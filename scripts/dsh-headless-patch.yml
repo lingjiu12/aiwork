@@ -1,0 +1,8 @@
+# AIWork overlay for DeepSeek Harness headless profile:
+# Re-enables local credentials store (~/.dsh/.credentials.yaml) and selects DeepSeek-V4.1-Flash (deepseek-flash).
+- id: credentials
+  disabled: false
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash

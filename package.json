@@ -1,0 +1,22 @@
+{
+  "name": "aiwork",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Personal multi-agent coding workbench (Codex, Antigravity, DeepSeek Harness) with shared MCP bus & Git worktrees",
+  "workspaces": [
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm --workspace=apps/server run dev",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build": "npm --workspace=apps/server run build && npm --workspace=apps/web run build",
+    "start": "npm --workspace=apps/server run start",
+    "up": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/aiwork-launcher.ps1 -Mode start",
+    "restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/aiwork-launcher.ps1 -Mode rebuild",
+    "stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/aiwork-launcher.ps1 -Mode stop",
+    "status": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/aiwork-launcher.ps1 -Mode status",
+    "test": "npm --workspace=apps/server run test"
+  }
+}

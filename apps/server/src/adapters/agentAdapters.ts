@@ -1,0 +1,718 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnCli } from './cliProcess.js';
+import { AGY_DEFAULT_MODEL, DSH_PROVIDER, splitModelArgs } from './agentModels.js';
+import type {
+  AgentConfig,
+  AgentHealth,
+  AgentId,
+  ArtifactRecord,
+  MessageRecord,
+  TaskRecord,
+  UsageMetrics,
+  WorkbenchSettings
+} from '../types.js';
+import { addUsage, createEmptyUsage, extractUsageFromEvent } from '../billing/pricing.js';
+
+
+export interface AdapterExecutionInput {
+  runId: string;
+  task: TaskRecord;
+  agentConfig: AgentConfig;
+  settings: WorkbenchSettings;
+  prompt: string;
+  workingDir: string;
+  repoGitDir: string | null;
+  previousSessionId: string | null;
+  mcpUrl: string;
+  busToken: string;
+  busCliPath: string;
+  onLog: (stream: 'stdout' | 'stderr' | 'tool' | 'assistant' | 'system', text: string) => void;
+  onSessionId: (sessionId: string) => void;
+  onUsage?: (usage: UsageMetrics, durationMs: number) => void;
+}
+
+export interface AdapterExecutionResult {
+  exitCode: number;
+  summary: string;
+  sessionId: string | null;
+  modelUsed: string | null;
+  usage: UsageMetrics;
+  durationMs: number;
+  timedOut: boolean;
+  cancelled: boolean;
+}
+
+export function resolveBinary(configuredPath: string, agentId: AgentId): string | null {
+  if (configuredPath && fs.existsSync(configuredPath)) {
+    return configuredPath;
+  }
+
+  // Common Windows fallback locations
+  const candidates: string[] = [];
+  const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
+  const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
+
+  if (agentId === 'antigravity') {
+    candidates.push(
+      path.join(localAppData, 'agy', 'bin', 'agy.exe'),
+      path.join(localAppData, 'Programs', 'agy', 'agy.exe')
+    );
+  } else if (agentId === 'codex') {
+    candidates.push(path.join(appData, 'npm', 'codex.cmd'));
+  } else if (agentId === 'deepseek') {
+    if (process.env.AIWORK_DSH_BIN) {
+      candidates.push(process.env.AIWORK_DSH_BIN);
+    }
+    candidates.push(
+      path.join(localAppData, 'Programs', 'deepseek-harness', 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd'),
+      path.join(localAppData, 'deepseekharness', 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd')
+    );
+  }
+
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+
+  // Check PATH entries
+  const pathEnv = (process.env.PATH ?? '').split(path.delimiter);
+  const names =
+    process.platform === 'win32'
+      ? [configuredPath, `${configuredPath}.exe`, `${configuredPath}.cmd`, `${configuredPath}.bat`]
+      : [configuredPath];
+  for (const dir of pathEnv) {
+    if (!dir) continue;
+    for (const name of names) {
+      if (!name || path.isAbsolute(name)) continue;
+      const full = path.join(dir, name);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function ensureAntigravityMcpConfig(workingDir: string, mcpUrl: string, repoGitDir: string | null, busCliPath: string): void {
+  const agentsDir = path.join(workingDir, '.agents');
+  const configPath = path.join(agentsDir, 'mcp_config.json');
+  fs.mkdirSync(agentsDir, { recursive: true });
+
+  let config: Record<string, unknown> = {};
+  if (fs.existsSync(configPath)) {
+    try {
+      config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    } catch {
+      config = {};
+    }
+  }
+  const existingServers = (config.mcpServers ?? {}) as Record<string, unknown>;
+  config.mcpServers = {
+    ...existingServers,
+    'aiwork-bus': {
+      command: process.execPath,
+      args: [path.join(path.dirname(busCliPath), 'aiwork-mcp-stdio.mjs'), mcpUrl]
+    }
+  };
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+
+  // Keep auto-injected MCP config out of git diff via .git/info/exclude
+  if (repoGitDir) {
+    const excludeFile = path.join(repoGitDir, 'info', 'exclude');
+    try {
+      fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
+      const current = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+      if (!current.includes('.agents/mcp_config.json')) {
+        fs.appendFileSync(excludeFile, `\n# AIWork auto-injected MCP bus config\n.agents/mcp_config.json\n`, 'utf8');
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
+export function buildAgentPrompt(params: {
+  task: TaskRecord;
+  agentId: AgentId;
+  instruction: string;
+  recentMessages: MessageRecord[];
+  artifacts: ArtifactRecord[];
+  mcpUrl: string;
+  busCliPath: string;
+  verifyCommand?: string | null;
+}): string {
+  const { task, agentId, instruction, recentMessages, artifacts, mcpUrl, busCliPath, verifyCommand } = params;
+  const teammates = task.assignedAgents.filter((a) => a !== agentId).join(', ') || '无';
+  const msgSummary = recentMessages
+    .slice(-8)
+    .map((m) => `- [${m.fromAgent} -> ${m.toAgent}] (${m.kind}${m.artifactId ? `, art:${m.artifactId}` : ''}): ${m.content.slice(0, 300)}`)
+    .join('\n');
+  const artSummary = artifacts
+    .slice(0, 6)
+    .map((a) => `- ${a.id} | ${a.kind} | ${a.title} (by ${a.author})`)
+    .join('\n');
+
+  return [
+    `你是 AIWork 多 Agent 编程工作台中的成员 **${agentId}**。`,
+    `任务 ID: ${task.id}`,
+    `任务标题: ${task.title}`,
+    `协作模式: ${task.workflowMode} | 队友: ${teammates} | 分支: ${task.branchName ?? '当前目录'}`,
+    ``,
+    `## 本次指令`,
+    instruction,
+    ``,
+    `## 原始任务需求`,
+    task.description,
+    verifyCommand ? `\n## 本项目验证命令（改完代码后请执行）\n\`${verifyCommand}\`` : '',
+    msgSummary ? `\n## 最近协作消息\n${msgSummary}` : '',
+    artSummary ? `\n## 共享黑板产物索引\n${artSummary}` : '',
+    ``,
+    `## 跨 Agent 通信规范（重要）`,
+    `1. 优先通过已挂载的 MCP 服务 \`aiwork-bus\` (${mcpUrl}) 调用工具：`,
+    `   - \`read_inbox(task_id="${task.id}", agent_id="${agentId}")\``,
+    `   - \`post_artifact(task_id="${task.id}", author="${agentId}", title=..., kind=..., content=...)\``,
+    `   - \`send_message(task_id="${task.id}", from_agent="${agentId}", to_agent="codex|antigravity|deepseek|human", content=...)\``,
+    `   - \`reserve_paths(task_id="${task.id}", agent_id="${agentId}", paths=[...])\``,
+    `   - \`update_task_status(task_id="${task.id}", agent_id="${agentId}", status="ready_for_merge|blocked", note=...)\``,
+    `   - \`request_human_approval(task_id="${task.id}", agent_id="${agentId}", reason=...)\``,
+    `2. 如果当前运行环境未启用 MCP，可直接执行命令行总线兜底：`,
+    `   \`node "${busCliPath}" send --task ${task.id} --from ${agentId} --to <target> --msg "<精简消息>"\``,
+    `   \`node "${busCliPath}" artifact --task ${task.id} --author ${agentId} --kind spec --title "<标题>" --content "<内容>"\``,
+    `   \`node "${busCliPath}" status --task ${task.id} --agent ${agentId} --status ready_for_merge --note "<说明>"\``,
+    `3. 保持发给队友的消息简短清晰，长文档或代码契约先用 post_artifact 存入黑板再引用 artifact_id。完成代码修改后请运行相关测试并总结改动。`
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function parseJsonLine(line: string): Record<string, unknown> | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function probeTcpPort(port: number, timeoutMs = 150): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+export async function detectLocalProxyUrl(): Promise<string | null> {
+  if (process.env.HTTPS_PROXY) return process.env.HTTPS_PROXY;
+  if (process.env.HTTP_PROXY) return process.env.HTTP_PROXY;
+
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'reg',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+        { encoding: 'utf8', windowsHide: true, timeout: 2000 }
+      );
+      const enabledMatch = out.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/);
+      const serverMatch = out.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/);
+      if (enabledMatch && parseInt(enabledMatch[1], 16) === 1 && serverMatch) {
+        const raw = serverMatch[1].trim();
+        const httpEntry = raw.match(/https?=([^;]+)/i)?.[1] ?? raw.split(';')[0];
+        if (httpEntry) {
+          return /^[a-zA-Z]+:\/\//.test(httpEntry) ? httpEntry : `http://${httpEntry}`;
+        }
+      }
+    } catch {
+      // Ignore registry read error and fall back to port probe
+    }
+  }
+
+  for (const port of [1088, 1089, 7897, 7890, 10808, 10809, 2080, 1080]) {
+    if (await probeTcpPort(port)) {
+      return `http://127.0.0.1:${port}`;
+    }
+  }
+  return null;
+}
+
+export function killProcessTree(child: ChildProcess): void {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    killer.once('error', () => child.kill());
+  } else {
+    child.kill('SIGTERM');
+  }
+}
+
+function readCliVersion(binary: string): Promise<string> {
+  return new Promise((resolve) => {
+    const child = spawnCli(binary, ['--version'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => { killProcessTree(child); resolve('detected'); }, 6000);
+    child.stdout.setEncoding('utf8').on('data', (text: string) => { out = (out + text).slice(-2048); });
+    child.stderr.setEncoding('utf8').on('data', (text: string) => { err = (err + text).slice(-2048); });
+    child.once('error', () => { clearTimeout(timer); resolve('detected'); });
+    child.once('close', () => {
+      clearTimeout(timer);
+      resolve((out || err).trim().split(/\r?\n/).filter(Boolean).pop()?.slice(0, 80) || 'detected');
+    });
+  });
+}
+
+export class AgentRunnerManager {
+  private running = new Map<string, { child: ChildProcess; agentId: AgentId; taskId: string; cancelled: boolean }>();
+
+  getActiveRunCount(agentId: AgentId): number {
+    let count = 0;
+    for (const item of this.running.values()) {
+      if (item.agentId === agentId) count++;
+    }
+    return count;
+  }
+
+  getTotalActiveRunCount(): number {
+    return this.running.size;
+  }
+
+  isAgentBusyOnTask(taskId: string, agentId: AgentId): boolean {
+    for (const item of this.running.values()) {
+      if (item.taskId === taskId && item.agentId === agentId) return true;
+    }
+    return false;
+  }
+
+  cancelRun(runId: string): boolean {
+    const entry = this.running.get(runId);
+    if (!entry) return false;
+    entry.cancelled = true;
+    killProcessTree(entry.child);
+    return true;
+  }
+
+  cancelAllRuns(): string[] {
+    const cancelled: string[] = [];
+    for (const [runId, entry] of this.running.entries()) {
+      entry.cancelled = true;
+      killProcessTree(entry.child);
+      cancelled.push(runId);
+    }
+    return cancelled;
+  }
+
+  async checkHealth(settings: WorkbenchSettings): Promise<AgentHealth[]> {
+    const ids: AgentId[] = ['codex', 'antigravity', 'deepseek'];
+    return Promise.all(
+      ids.map(async (id) => {
+        const cfg = settings.agents[id];
+        const resolved = resolveBinary(cfg.binaryPath, id);
+        if (!resolved) {
+          let hint: string | null = `未找到可执行文件：${cfg.binaryPath}`;
+          if (id === 'antigravity') {
+            hint = '尚未安装 agy CLI：在 PowerShell 运行 irm https://antigravity.google/cli/install.ps1 | iex 安装并登录即可自动识别。';
+          }
+          return {
+            id,
+            name: cfg.name,
+            role: cfg.role,
+            binaryPath: cfg.binaryPath,
+            resolvedPath: null,
+            available: false,
+            version: null,
+            hint,
+            activeRuns: this.getActiveRunCount(id)
+          };
+        }
+
+        const version = await readCliVersion(resolved);
+
+        return {
+          id,
+          name: cfg.name,
+          role: cfg.role,
+          binaryPath: cfg.binaryPath,
+          resolvedPath: resolved,
+          available: true,
+          version,
+          hint: null,
+          activeRuns: this.getActiveRunCount(id)
+        };
+      })
+    );
+  }
+
+  async execute(input: AdapterExecutionInput): Promise<AdapterExecutionResult> {
+    const { agentConfig, workingDir, repoGitDir, mcpUrl, prompt, previousSessionId, onLog, onSessionId, onUsage } = input;
+    const startedMs = Date.now();
+    const emptyUsage = createEmptyUsage();
+    const resolved = resolveBinary(agentConfig.binaryPath, agentConfig.id);
+    if (!resolved) {
+      const msg =
+        agentConfig.id === 'antigravity'
+          ? '未检测到 agy CLI。请先在 PowerShell 运行 `irm https://antigravity.google/cli/install.ps1 | iex` 安装并运行一次 `agy` 登录。'
+          : `未找到 ${agentConfig.name} 可执行文件 (${agentConfig.binaryPath})，请在右上角设置中检查路径。`;
+      onLog('stderr', msg);
+      return {
+        exitCode: 127,
+        summary: msg,
+        sessionId: null,
+        modelUsed: agentConfig.model,
+        usage: emptyUsage,
+        durationMs: Date.now() - startedMs,
+        timedOut: false,
+        cancelled: false
+      };
+    }
+
+    const command = resolved;
+    let args: string[] = [];
+    let feedStdin = false;
+    let modelPatchPath: string | undefined;
+    const legacy = splitModelArgs(agentConfig);
+    const extraArgs = agentConfig.model ? legacy.args : agentConfig.extraArgs;
+    const effectiveModel =
+      agentConfig.model ??
+      legacy.model ??
+      (agentConfig.id === 'antigravity' ? AGY_DEFAULT_MODEL : agentConfig.id === 'deepseek' ? 'deepseek-flash' : null);
+
+    if (agentConfig.id === 'codex') {
+      args = [
+        'exec',
+        '--json',
+        '--cd',
+        workingDir,
+        '--sandbox',
+        'workspace-write',
+        '--skip-git-repo-check',
+        '-c',
+        `mcp_servers.aiwork.url=${mcpUrl}`,
+        '-c',
+        'mcp_servers.aiwork.bearer_token_env_var=AIWORK_BUS_TOKEN',
+        '-c',
+        'mcp_servers.aiwork.default_tools_approval_mode=approve'
+      ];
+      if (repoGitDir) {
+        args.push('--add-dir', repoGitDir);
+      }
+      if (agentConfig.model) args.push('--model', agentConfig.model);
+      args.push(...extraArgs);
+      args.push('-'); // read prompt cleanly from stdin
+      feedStdin = true;
+    } else if (agentConfig.id === 'deepseek') {
+      const dshPatchPath = path.join(path.dirname(input.busCliPath), 'dsh-headless-patch.yml');
+      args = ['--profile', 'headless'];
+      if (fs.existsSync(dshPatchPath)) {
+        args.push('--patch', dshPatchPath);
+      }
+      if (agentConfig.model) {
+        // Harness applies patches in order, including when it resumes a session.
+        const patchPath = path.join(os.tmpdir(), `aiwork-dsh-model-${randomUUID()}.yml`);
+        const patch = [{ id: 'agent-default-model', config: { provider: DSH_PROVIDER, model: agentConfig.model } }];
+        try {
+          fs.writeFileSync(patchPath, JSON.stringify(patch), { flag: 'wx' });
+        } catch {
+          const msg = '无法写入 DeepSeek 本轮运行的模型配置。';
+          onLog('stderr', msg);
+          return {
+            exitCode: 1,
+            summary: msg,
+            sessionId: null,
+            modelUsed: effectiveModel,
+            usage: emptyUsage,
+            durationMs: Date.now() - startedMs,
+            timedOut: false,
+            cancelled: false
+          };
+        }
+        modelPatchPath = patchPath;
+        args.push('--patch', patchPath);
+      }
+      args.push('--json', '--permission-mode', 'danger-full-access', '--approval-policy', 'never');
+      if (previousSessionId) {
+        args.push('--session-id', previousSessionId);
+      }
+      args.push(...extraArgs);
+      args.push('-'); // read prompt cleanly from stdin
+      feedStdin = true;
+    } else if (agentConfig.id === 'antigravity') {
+      ensureAntigravityMcpConfig(workingDir, mcpUrl, repoGitDir, input.busCliPath);
+      args = [
+        '-p',
+        prompt,
+        '--output-format',
+        'stream-json',
+        '--dangerously-skip-permissions'
+      ];
+      if (agentConfig.model || !legacy.model) args.push('--model', agentConfig.model ?? AGY_DEFAULT_MODEL);
+      if (repoGitDir) {
+        args.push('--add-dir', repoGitDir);
+      }
+      if (previousSessionId) {
+        args.push('--conversation', previousSessionId);
+      }
+      args.push(...extraArgs);
+      feedStdin = false;
+    }
+
+    const detectedProxy = agentConfig.id === 'antigravity' ? await detectLocalProxyUrl() : null;
+    onLog(
+      'system',
+      `启动 ${agentConfig.name}${agentConfig.model ? ` | 模型: ${agentConfig.model}` : ''} | 工作目录: ${workingDir}${detectedProxy ? ` | 自动代理: ${detectedProxy}` : ''}`
+    );
+
+    return new Promise<AdapterExecutionResult>((resolve) => {
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        AIWORK_TASK_ID: input.task.id,
+        AIWORK_AGENT_ID: agentConfig.id,
+        AIWORK_MCP_URL: mcpUrl,
+        AIWORK_BUS_TOKEN: input.busToken
+      };
+      if (detectedProxy) {
+        childEnv.HTTP_PROXY = detectedProxy;
+        childEnv.HTTPS_PROXY = detectedProxy;
+        childEnv.ALL_PROXY = detectedProxy;
+        childEnv.http_proxy = detectedProxy;
+        childEnv.https_proxy = detectedProxy;
+        childEnv.all_proxy = detectedProxy;
+        childEnv.NO_PROXY = '127.0.0.1,localhost,::1';
+        childEnv.no_proxy = '127.0.0.1,localhost,::1';
+      }
+
+      const child = spawnCli(command, args, {
+        cwd: workingDir,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: childEnv
+      });
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+
+      const entry = { child, agentId: agentConfig.id, taskId: input.task.id, cancelled: false };
+      this.running.set(input.runId, entry);
+
+      let capturedSessionId: string | null = previousSessionId;
+      let lastAssistantText = '';
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let timedOut = false;
+      let agyResultStatus: 'none' | 'ok' | 'error' = 'none';
+      let accumulatedUsage: UsageMetrics = createEmptyUsage();
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        onLog('stderr', `运行超时（>${input.settings.runTimeoutSec}s），已触发熔断终止子进程。`);
+        killProcessTree(child);
+      }, input.settings.runTimeoutSec * 1000);
+
+      const processLine = (line: string, isErr: boolean) => {
+        if (!line.trim()) return;
+        if (isErr) {
+          onLog('stderr', line);
+          return;
+        }
+        const obj = parseJsonLine(line);
+        if (!obj) {
+          lastAssistantText = line;
+          onLog('stdout', line);
+          return;
+        }
+
+        // Capture session / thread / conversation IDs across Codex / dsh / agy NDJSON formats
+        const sid =
+          (typeof obj.thread_id === 'string' && obj.thread_id) ||
+          (typeof obj.session_id === 'string' && obj.session_id) ||
+          (typeof obj.sessionId === 'string' && obj.sessionId) ||
+          (typeof obj.conversation_id === 'string' && obj.conversation_id) ||
+          null;
+        if (sid && sid !== capturedSessionId) {
+          capturedSessionId = sid;
+          onSessionId(sid);
+        }
+
+        // Capture live token usage across Codex (turn.completed), DeepSeek (step_end), and Antigravity (result)
+        const usageDelta = extractUsageFromEvent(obj);
+        if (usageDelta) {
+          accumulatedUsage = addUsage(accumulatedUsage, usageDelta);
+          onUsage?.(accumulatedUsage, Date.now() - startedMs);
+        }
+
+        const eventType = String(obj.type ?? obj.event ?? '');
+        if (eventType === 'result' && obj.result && typeof obj.result === 'object') {
+          const r = obj.result as Record<string, unknown>;
+          const failed = (typeof r.error === 'string' && r.error) || (typeof r.status === 'string' && r.status !== 'SUCCESS');
+          if (failed) {
+            agyResultStatus = 'error';
+            lastAssistantText = typeof r.error === 'string' && r.error ? r.error : `Antigravity 结束状态：${r.status}`;
+            onLog('stderr', `[agy result error] ${lastAssistantText}`);
+          } else {
+            agyResultStatus = 'ok';
+            if (typeof r.response === 'string' && r.response) {
+              lastAssistantText = r.response;
+              onLog('assistant', r.response);
+            }
+          }
+          // agy can keep a background handle open after emitting the final result; give it 1.5s then clean exit
+          setTimeout(() => {
+            if (this.running.has(input.runId)) {
+              killProcessTree(child);
+            }
+          }, 1500);
+          return;
+        }
+        if (eventType === 'final') {
+          if (obj.reason && typeof obj.reason === 'object') {
+            const reason = obj.reason as Record<string, unknown>;
+            if (reason.kind === 'error' && reason.error && typeof reason.error === 'object') {
+              agyResultStatus = 'error';
+              const errMsg = String((reason.error as Record<string, unknown>).message ?? line);
+              lastAssistantText = errMsg;
+              onLog('stderr', `[dsh error] ${errMsg}`);
+              return;
+            }
+          }
+          if (typeof obj.text === 'string' && obj.text) {
+            lastAssistantText = obj.text;
+            onLog('assistant', obj.text);
+            return;
+          }
+        }
+        if (eventType === 'error' && typeof obj.message === 'string') {
+          lastAssistantText = obj.message;
+          onLog('stderr', obj.message);
+          return;
+        }
+        if (eventType === 'turn.completed') {
+          agyResultStatus = 'ok';
+          onLog('stdout', line.slice(0, 600));
+          setTimeout(() => {
+            if (this.running.has(input.runId)) {
+              killProcessTree(child);
+            }
+          }, 1500);
+          return;
+        }
+        if (eventType === 'turn.failed' && obj.error && typeof obj.error === 'object') {
+          agyResultStatus = 'error';
+          const errMsg = String((obj.error as Record<string, unknown>).message ?? line);
+          lastAssistantText = errMsg;
+          onLog('stderr', `[turn.failed] ${errMsg}`);
+          return;
+        }
+        if (eventType === 'item.completed' && obj.item && typeof obj.item === 'object') {
+          const item = obj.item as Record<string, unknown>;
+          if (item.type === 'agent_message' && typeof item.text === 'string') {
+            lastAssistantText = item.text;
+            onLog('assistant', item.text);
+            return;
+          }
+          if (item.type === 'error' && typeof item.message === 'string') {
+            onLog('stderr', item.message);
+            return;
+          }
+          if (item.type === 'command_execution' || item.type === 'mcp_tool_call') {
+            onLog('tool', `[${String(item.type)}] ${JSON.stringify(item).slice(0, 500)}`);
+            return;
+          }
+        }
+        if (typeof obj.text === 'string') {
+          lastAssistantText = obj.text;
+          onLog('assistant', obj.text);
+          return;
+        }
+        if (typeof obj.content === 'string') {
+          lastAssistantText = obj.content;
+          onLog('assistant', obj.content);
+          return;
+        }
+        if (typeof obj.result === 'string') {
+          lastAssistantText = obj.result;
+          onLog('assistant', obj.result);
+          return;
+        }
+        if (eventType.includes('tool')) {
+          onLog('tool', line.slice(0, 600));
+          return;
+        }
+        onLog('stdout', line.slice(0, 600));
+      };
+
+      child.stdout.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() ?? '';
+        for (const l of lines) processLine(l, false);
+      });
+
+      child.stderr.on('data', (chunk: string) => {
+        stderrBuf += chunk;
+        const lines = stderrBuf.split(/\r?\n/);
+        stderrBuf = lines.pop() ?? '';
+        for (const l of lines) processLine(l, true);
+      });
+
+      child.stdin.on('error', (err) => onLog('stderr', `无法写入 Agent 标准输入：${err.message}`));
+      child.stdin.end(feedStdin ? prompt : undefined, 'utf8');
+
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        this.running.delete(input.runId);
+        onLog('stderr', `进程启动失败: ${err.message}`);
+        resolve({
+          exitCode: 1,
+          summary: `启动失败: ${err.message}`,
+          sessionId: capturedSessionId,
+          modelUsed: effectiveModel,
+          usage: accumulatedUsage,
+          durationMs: Date.now() - startedMs,
+          timedOut,
+          cancelled: entry.cancelled
+        });
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (stdoutBuf.trim()) processLine(stdoutBuf, false);
+        if (stderrBuf.trim()) processLine(stderrBuf, true);
+        this.running.delete(input.runId);
+        const normalizedCode =
+          agyResultStatus === 'ok'
+            ? 0
+            : agyResultStatus === 'error'
+              ? (code && code !== 0 ? code : 1)
+              : (code ?? (timedOut ? 124 : 1));
+        resolve({
+          exitCode: normalizedCode,
+          summary: lastAssistantText || (normalizedCode === 0 ? '执行完成' : `退出码 ${normalizedCode}`),
+          sessionId: capturedSessionId,
+          modelUsed: effectiveModel,
+          usage: accumulatedUsage,
+          durationMs: Date.now() - startedMs,
+          timedOut,
+          cancelled: entry.cancelled
+        });
+      });
+    }).finally(() => {
+      if (modelPatchPath) {
+        try {
+          fs.unlinkSync(modelPatchPath);
+        } catch {
+          // The per-run patch no longer affects any invocation.
+        }
+      }
+    });
+  }
+}
