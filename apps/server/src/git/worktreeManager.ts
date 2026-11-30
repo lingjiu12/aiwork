@@ -131,7 +131,7 @@ export class GitWorktreeManager {
     return { exists: true, isGitRepo: true, currentBranch, dirtyCount };
   }
 
-  async ensureWorktree(repoPath: string, taskId: string): Promise<WorktreeInfo> {
+  async ensureWorktree(repoPath: string, taskId: string, agentId?: string): Promise<WorktreeInfo> {
     const resolvedRepo = path.resolve(repoPath);
     if (!(await this.isGitRepo(resolvedRepo))) {
       return {
@@ -155,16 +155,16 @@ export class GitWorktreeManager {
 
     return this.withRepoLock(resolvedRepo, async () => {
       const baseBranch = await this.getCurrentBranch(resolvedRepo);
-      const branchName = `aiwork/${taskId}`;
+      const branchName = agentId ? `aiwork/${taskId}/${agentId}` : `aiwork/${taskId}`;
       const worktreesRoot = path.join(resolvedRepo, '.worktrees');
-      const worktreePath = path.join(worktreesRoot, taskId);
+      const worktreePath = agentId ? path.join(worktreesRoot, taskId, agentId) : path.join(worktreesRoot, taskId);
 
       if (fs.existsSync(worktreePath)) {
         if (!await this.isTaskWorktree(resolvedRepo, worktreePath, branchName)) throw new Error('任务目录已存在，但与当前任务分支不匹配。');
         return { isGitRepo: true, worktreePath, branchName, baseBranch };
       }
 
-      fs.mkdirSync(worktreesRoot, { recursive: true });
+      fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
       // Check if branch already exists
       let branchExists = false;
       try {
@@ -320,6 +320,7 @@ export class GitWorktreeManager {
       if (cleanup) {
         try {
           await this.git(resolvedRepo, ['worktree', 'remove', '--force', worktreePath]);
+          this.cleanupEmptyParent(resolvedRepo, worktreePath);
           await this.git(resolvedRepo, ['branch', '-d', branchName]);
           cleanupComplete = true;
         } catch {
@@ -350,9 +351,22 @@ export class GitWorktreeManager {
       if (worktreePath && fs.existsSync(worktreePath)) {
         if (!await this.isTaskWorktree(resolvedRepo, worktreePath, branchName)) throw new Error('无法确认工作树属于当前任务。');
         await this.git(resolvedRepo, ['worktree', 'remove', '--force', worktreePath]);
+        this.cleanupEmptyParent(resolvedRepo, worktreePath);
       }
       const branch = await this.git(resolvedRepo, ['for-each-ref', '--format=%(refname)', `refs/heads/${branchName}`]);
       if (branch.stdout.split(/\r?\n/).includes(`refs/heads/${branchName}`)) await this.git(resolvedRepo, ['branch', '-D', branchName]);
     });
+  }
+
+  private cleanupEmptyParent(resolvedRepo: string, worktreePath: string): void {
+    const worktreesRoot = path.resolve(resolvedRepo, '.worktrees');
+    const parent = path.dirname(path.resolve(worktreePath));
+    if (parent !== worktreesRoot && parent.startsWith(worktreesRoot + path.sep)) {
+      try {
+        fs.rmdirSync(parent);
+      } catch {
+        // Not empty or already removed
+      }
+    }
   }
 }

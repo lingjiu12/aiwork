@@ -124,7 +124,7 @@ aiwork/
 ├── scripts/
 │   ├── aiwork-launcher.ps1                   # 后台启停/构建/健康检查 PowerShell 核心脚本
 │   ├── dev.mjs                               # 开发模式启动器（同时拉起后端 :4388 与前端 Vite :5173）
-│   ├── aiwork-mcp-stdio.mjs                  # Stdio -> Streamable HTTP MCP 令牌桥接脚本（供 agy 使用）
+│   ├── aiwork-mcp-stdio.mjs                  # Stdio -> Streamable HTTP MCP 令牌桥接脚本（供 agy / dsh 使用）
 │   ├── aiwork-bus.mjs                        # 零依赖命令行总线工具（send / artifact / status，携带 Bearer Token）
 │   ├── agy-proxy.ps1                         # agy 自动代理检测脚本（PowerShell 核心实现）
 │   ├── agy-proxy.cmd                         # agy 自动代理启动封装（CMD 入口）
@@ -136,27 +136,29 @@ aiwork/
     │   ├── package.json
     │   ├── tsconfig.json
     │   └── src/
-    │       ├── index.ts                      # Fastify 入口：同源/回环校验、按次令牌鉴权、REST API、/ws、/mcp、静态托管
-    │       ├── types.ts                      # 全量 TypeScript 领域模型与分页/账单类型定义
+    │       ├── index.ts                      # Fastify 入口：同源/回环校验、按次令牌鉴权、REST API（含 /verify、/compare、/logs）、/ws、/mcp、静态托管
+    │       ├── types.ts                      # 全量 TypeScript 领域模型（含结构化审批、验收结果、独立工作树、日志分页）
     │       ├── db/
-    │       │   └── database.ts               # node:sqlite 封装（8 张表 CRUD、倒序分页消息、全量 SQL 账单聚合、目录级会话续接）
+    │       │   └── database.ts               # node:sqlite 封装（8 张表 CRUD、倒序分页消息与运行日志、全量 SQL 账单聚合、目录级会话续接）
     │       ├── events/
     │       │   └── eventBus.ts               # 进程内事件总线 + WebSocket 多客户端广播
     │       ├── billing/
     │       │   └── pricing.ts                # 跨 Agent Token 用量解析、缓存命中计算与费用估算模型
+    │       ├── verify/
+    │       │   └── verifyRunner.ts           # 一键验收门禁执行器（PowerShell 退出码透传、超时强杀进程树、输出截断）
     │       ├── mcp/
-    │       │   └── mcpServer.ts              # Streamable HTTP MCP 服务端（7 个共享协作工具 + 身份权限校验）
+    │       │   └── mcpServer.ts              # Streamable HTTP MCP 服务端（7 个共享协作工具 + 结构化审批 + 身份权限校验）
     │       ├── git/
-    │       │   └── worktreeManager.ts        # 串行锁 Worktree 创建、归属校验、未提交改动快照预检、安全合并与干净回滚
+    │       │   └── worktreeManager.ts        # 串行锁 Worktree 创建（共享与按 Agent 独立分支）、归属校验、未提交快照预检与干净回滚
     │       ├── adapters/
     │       │   ├── cliProcess.ts             # 基于 cross-spawn 的跨平台 CLI 启动封装（兼容 Windows 含空格路径）
     │       │   ├── agentModels.ts            # 三大 Agent 模型列表、默认值与参数解析
     │       │   ├── agentRuntime.ts           # 实时模型列表、Codex/agy 限额与 DeepSeek 余额探测器
-    │       │   └── agentAdapters.ts          # Codex / agy / dsh 适配器、NDJSON 解析、自动代理、进程树强杀
+    │       │   └── agentAdapters.ts          # Codex / agy / dsh 适配器、会话续接、增量 Prompt、结构化日志分类、进程树强杀
     │       ├── orchestrator/
-    │       │   └── orchestrator.ts           # 推拉唤醒引擎、任务级互斥、双熔断器、协作模板、人工审批放行
+    │       │   └── orchestrator.ts           # 推拉唤醒引擎、任务级互斥、独立分支并行扇出、AI 独立裁判对比、双熔断与人工审批
     │       └── __tests__/
-    │           └── workbench.test.ts         # 12 项端到端与回归集成测试
+    │           └── workbench.test.ts         # 17 项端到端与回归集成测试
     └── web/                                  # Web 浏览器中控台（@aiwork/web）
         ├── package.json
         ├── tsconfig.json
@@ -167,12 +169,14 @@ aiwork/
             ├── index.css                     # Tailwind CSS v4 与滚动条样式
             ├── types.ts                      # 前端共享类型定义
             ├── api.ts                        # REST 客户端（含 AbortSignal）+ 自动重连 WebSocket 订阅器
-            ├── App.tsx                       # 中控台主界面（顶部导航/退出、项目切换、任务看板、4 页签、审批横幅、竞态隔离）
+            ├── App.tsx                       # 中控台主界面（顶栏桌面通知/待审批跳转、项目切换、任务看板、4 页签、独立分支切换与验收合并）
             └── components/
                 ├── AgentOverview.tsx         # 顶部三大 Agent 健康灯、实时限额/余额与全局模型切换卡片
+                ├── ApprovalCard.tsx          # 结构化权限/审批卡片（类别徽标、待执行命令、路径标签、快捷选项、放行目标）
                 ├── BillingPage.tsx           # 实时消耗账单页（KPI 卡片、按 Agent/任务汇总、服务端分页明细、CSV 导出）
-                ├── NewTaskModal.tsx          # 派发新任务弹窗（选项目/目录、协作模式、参与 Agent、任务级模型覆盖）
+                ├── NewTaskModal.tsx          # 派发新任务弹窗（选项目、协作模式、工作树隔离方式、参与 Agent、任务级模型覆盖）
                 ├── ProjectsModal.tsx         # 项目仓库管理弹窗（增删改收藏、实时分支与脏状态、默认验收命令）
+                ├── RunLogsPane.tsx           # 按 Run 懒加载的运行日志面板（倒序游标分页、流类型过滤、关键词高亮检索、滚底开关）
                 └── SettingsDrawer.tsx        # 右侧配置抽屉（CLI 路径、默认仓库、熔断参数、MCP 地址复制）
 ```
 

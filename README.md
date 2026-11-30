@@ -8,8 +8,10 @@
 
 - **共享 MCP 通信总线** (`http://127.0.0.1:4388/mcp`)：暴露 7 个工具（`get_task_context`、`send_message`、`read_inbox`、`post_artifact`、`update_task_status`、`reserve_paths`、`request_human_approval`），并内置 `scripts/aiwork-bus.mjs` 命令行兜底。
 - **推拉自动唤醒 + 防死循环熔断**：Agent A 给 Agent B 发消息后自动唤醒 B；达到 `maxHops` 互聊上限或连续失败阈值时自动暂停并弹窗等你审批。
-- **Windows 原生 Git Worktree 隔离**：每个任务自动建 `.worktrees/<task-id>` 独立分支，所有 Git 变更串行加锁防 `.git/index.lock` 冲突，支持在网页端实时看 Diff、做 `git merge-tree` 无损冲突预检并一键合并。
-- **自动化代理与模型补丁**：`agy` 内置动态代理端口探测（同时提供 `scripts/agy-proxy.ps1` / `agy-proxy.cmd` 全局转发）；`dsh` 通过 `scripts/dsh-headless-patch.yml` 自动启用本地凭据并使用 DeepSeek-V4.1-Flash。
+- **Windows 原生 Git Worktree 隔离（共享接力 + 按 Agent 独立并行/赛马）**：支持单分支接力（`.worktrees/<task-id>`）与按 Agent 独立子工作树（`.worktrees/<task-id>/<agent-id>`），所有 Git 变更串行加锁防 `.git/index.lock` 冲突；支持 `git merge-tree` 无损冲突预检、一键验收门禁（自动生成黑板 `test_report`）、AI 独立裁判对比评审，以及分步合并 / 一键丢弃其余分支。
+- **结构化审批卡片与桌面通知**：支持 Agent 按类别（权限申请 / 方案拍板 / 预算确认 / 熔断暂停）上报待执行命令、涉及路径与快捷选项，并配合浏览器桌面通知提醒。
+- **实时消耗账单与按 Run 日志检索**：全量 SQL 聚合统计 Token / 缓存命中率 / 耗时 / 费用（支持分页与 CSV 导出）；运行日志按 Run 懒加载、倒序游标翻页、流类型筛选与转义关键词高亮。
+- **自动化代理与模型补丁**：`agy` 内置动态代理端口探测（同时提供 `scripts/agy-proxy.ps1` / `agy-proxy.cmd` 全局转发）；`dsh` 通过 `--patch` 自动启用本地凭据并挂载原生 stdio MCP 桥接。
 - **3 种协作模板**：单兵直派 (`direct`)、`Plan → Code → Review` 流水线、并行分治 (`parallel_split`)。
 
 ## 快速启动（推荐一键脚本）

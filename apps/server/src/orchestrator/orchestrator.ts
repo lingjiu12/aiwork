@@ -7,7 +7,7 @@ import type { GitWorktreeManager } from '../git/worktreeManager.js';
 import { AgentRunnerManager, buildAgentPrompt } from '../adapters/agentAdapters.js';
 import { AGY_DEFAULT_MODEL, splitModelArgs } from '../adapters/agentModels.js';
 import { createEmptyUsage, estimateRunCost } from '../billing/pricing.js';
-import type { AgentId, MessageRecord, RunRecord, TaskRecord } from '../types.js';
+import type { AgentId, AgentWorkspaceRecord, MessageRecord, RunRecord, TaskRecord } from '../types.js';
 
 export class WorkbenchOrchestrator {
   private pendingWakeups = new Map<string, string[]>(); // key = `${taskId}:${agentId}` -> messageIds
@@ -75,6 +75,56 @@ export class WorkbenchOrchestrator {
     if (!agents?.size) this.startingOrRunning.delete(taskId);
   }
 
+  async ensureAgentWorkspace(task: TaskRecord, agentId: AgentId): Promise<TaskRecord> {
+    if (task.isolationMode !== 'per_agent') {
+      return this.ensureTaskWorkspace(task);
+    }
+    if (!fs.statSync(task.repoPath, { throwIfNoEntry: false })?.isDirectory()) {
+      return this.blockWorkspace(task, '项目目录不可用，请恢复原目录后重新派发。');
+    }
+    const latest = this.db.getTask(task.id)!;
+    const existing = latest.agentWorkspaces[agentId];
+    if (existing && existing.status === 'active') {
+      if (!fs.statSync(existing.worktreePath, { throwIfNoEntry: false })?.isDirectory() ||
+          (existing.branchName && !await this.git.isTaskWorktree(latest.repoPath, existing.worktreePath, existing.branchName)) ||
+          (!existing.branchName && path.relative(existing.worktreePath, latest.repoPath))) {
+        return this.blockWorkspace(latest, `${agentId} 的独立工作树不可用，请恢复原工作树和分支后重新派发。`);
+      }
+      if (existing.branchName || !await this.git.hasCommits(latest.repoPath)) return latest;
+    }
+
+    const wt = await this.git.ensureWorktree(latest.repoPath, latest.id, agentId);
+    const refreshed = this.db.getTask(latest.id)!;
+    const record: AgentWorkspaceRecord = {
+      agentId,
+      worktreePath: wt.worktreePath,
+      branchName: wt.branchName,
+      baseBranch: wt.baseBranch,
+      status: 'active',
+      lastVerification: refreshed.agentWorkspaces[agentId]?.lastVerification ?? null
+    };
+    const nextWorkspaces: Partial<Record<AgentId, AgentWorkspaceRecord>> = {
+      ...refreshed.agentWorkspaces,
+      [agentId]: record
+    };
+    const updated = this.db.updateTask(latest.id, {
+      baseBranch: refreshed.baseBranch ?? wt.baseBranch,
+      agentWorkspaces: nextWorkspaces
+    })!;
+    this.bus.publish({ type: 'task:updated', task: updated });
+    if (wt.warning) {
+      const msg = this.db.createMessage({
+        taskId: latest.id,
+        fromAgent: 'system',
+        toAgent: 'human',
+        kind: 'system',
+        content: `[${agentId}] ${wt.warning}`
+      });
+      this.bus.publish({ type: 'message:created', message: msg });
+    }
+    return updated;
+  }
+
   async ensureTaskWorkspace(task: TaskRecord): Promise<TaskRecord> {
     if (!fs.statSync(task.repoPath, { throwIfNoEntry: false })?.isDirectory()) {
       return this.blockWorkspace(task, '项目目录不可用，请恢复原目录后重新派发。');
@@ -123,6 +173,27 @@ export class WorkbenchOrchestrator {
 
     const teammates = task.assignedAgents.filter((a) => a !== task.leadAgent);
 
+    // In per_agent isolation mode with multiple agents, fan out immediately so each agent
+    // builds in its own isolated Git worktree branch concurrently (parallel split or racing).
+    if (task.isolationMode === 'per_agent' && task.assignedAgents.length > 1) {
+      const settings = this.db.getSettings();
+      const targets = task.assignedAgents.filter((aid) => settings.agents[aid]?.enabled);
+      if (targets.length === 0) {
+        throw new Error('所选参与 Agent 均已停用，无法启动并行任务。');
+      }
+      const runs = await Promise.all(
+        targets.map((aid) => {
+          const perAgentInstruction = [
+            `当前任务启用了【按 Agent 独立工作树】模式，你运行在专属分支 \`aiwork/${task.id}/${aid}\` 的独立目录中，与队友物理隔离、互不冲突。`,
+            `请按原始任务需求独立完成你负责的实现与验证（不要等待队友完成），完成后调用 \`send_message(to_agent="human")\` 汇报你的实现要点与验证结果。`,
+            `如果本任务属于多人分工，可把接口契约写入共享黑板（\`post_artifact\`）供队友参考。`
+          ].join('\n');
+          return this.dispatchAgent(task.id, aid, perAgentInstruction, 'pipeline');
+        })
+      );
+      return runs[0];
+    }
+
     let instruction = task.description;
     if (task.workflowMode === 'plan_code_review' && teammates.length > 0) {
       const coder = teammates[0];
@@ -145,12 +216,88 @@ export class WorkbenchOrchestrator {
     return this.dispatchAgent(task.id, task.leadAgent, instruction, 'pipeline');
   }
 
+  async compareBranches(
+    taskId: string,
+    judgeAgentId?: AgentId
+  ): Promise<{ run: RunRecord; judgeAgent: AgentId; candidates: AgentId[] }> {
+    const task = this.db.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (task.isolationMode !== 'per_agent') {
+      throw new Error('仅「按 Agent 独立工作树」任务支持多分支 AI 对比评审。');
+    }
+    const activeWorkspaces = (['codex', 'antigravity', 'deepseek'] as AgentId[])
+      .map((aid) => task.agentWorkspaces[aid])
+      .filter((ws): ws is AgentWorkspaceRecord => Boolean(ws && ws.status === 'active' && ws.branchName));
+
+    if (activeWorkspaces.length < 2) {
+      throw new Error('至少需要 2 个活跃的 Agent 独立分支才能发起对比评审。');
+    }
+
+    const settings = this.db.getSettings();
+    const candidates = activeWorkspaces.map((ws) => ws.agentId);
+    const chosenJudge: AgentId | undefined =
+      judgeAgentId ??
+      (['antigravity', 'codex', 'deepseek'] as AgentId[]).find((aid) => !candidates.includes(aid) && settings.agents[aid]?.enabled) ??
+      (['antigravity', 'codex', 'deepseek'] as AgentId[]).find((aid) => settings.agents[aid]?.enabled);
+
+    if (!chosenJudge || !settings.agents[chosenJudge]?.enabled) {
+      throw new Error('没有可用的裁判 Agent，请检查 Agent 启用状态。');
+    }
+
+    const sections: string[] = [];
+    for (const ws of activeWorkspaces) {
+      let diffSummary = '';
+      try {
+        const diff = await this.git.getDiff(task.repoPath, ws.worktreePath, ws.branchName, ws.baseBranch);
+        const files = diff.statusLines.length > 0 ? diff.statusLines.join('\n') : '(无未提交或分支变更)';
+        const cappedDiff =
+          diff.diffText.length > 12_000
+            ? `${diff.diffText.slice(0, 12_000)}\n... [Diff 过长已截断，共 ${diff.diffText.length} 字符] ...`
+            : diff.diffText || '(无文本 Diff，可能仅含新文件或无改动)';
+        const verifyLine = ws.lastVerification
+          ? `${ws.lastVerification.status} (exit=${ws.lastVerification.exitCode ?? 'null'}, ${(ws.lastVerification.durationMs / 1000).toFixed(1)}s)`
+          : '尚未执行一键验收';
+        diffSummary = [
+          `### 候选分支：${ws.agentId} (\`${ws.branchName}\` ← \`${ws.baseBranch}\`)`,
+          `- 合并预检：${diff.mergeCheck ? `${diff.mergeCheck.clean ? '✅ 可干净合并' : '❌ 存在冲突'} — ${diff.mergeCheck.message}` : '未知'}`,
+          `- 验收门禁：${verifyLine}`,
+          `- 变更文件：\n\`\`\`\n${files}\n\`\`\``,
+          `- Diff 统计：\n\`\`\`\n${diff.diffStat || '(空)'}\n\`\`\``,
+          `- 代码 Diff：\n\`\`\`diff\n${cappedDiff}\n\`\`\``
+        ].join('\n');
+      } catch (err) {
+        diffSummary = `### 候选分支：${ws.agentId} (\`${ws.branchName}\`)\n- 读取 Diff 失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+      sections.push(diffSummary);
+    }
+
+    const judgePrompt = [
+      `你担任本次多分支对比评审的【独立裁判】（新开干净只读会话，保持客观中立）。`,
+      ``,
+      `## 严格约束`,
+      `1. **只读评审，严禁修改任何文件、严禁执行会改写代码或 Git 状态的命令**。`,
+      `2. 下方已提供完整的候选 Diff、合并预检与验收门禁结果，**无需再去重复跑额外测试脚本或逐行复测**，直接基于给定材料高效评审。`,
+      `3. 从「需求完整度、代码质量与可维护性、潜在 Bug/边界风险、验收与合并冲突」4 个维度横向对比，给出**明确主推分支结论**（如有亮点可简述 1~2 条可吸收点）。`,
+      `4. **严控篇幅**：黑板评审报告控制在 **800 字以内**（1 张简明对比表 + 核心差异/风险 3 条 + 推荐结论）；发给 \`human\` 的消息控制在 **200 字以内**（一句话结论 + 黑板产物 ID）。`,
+      `5. 评审完成后，调用 \`post_artifact(task_id="${task.id}", author="${chosenJudge}", kind="review", title="AI 分支对比评审报告 (${candidates.join(' vs ')})", content=...)\` 写入共享黑板，再调用 \`send_message(task_id="${task.id}", from_agent="${chosenJudge}", to_agent="human", content=...)\` 汇报结论。`,
+      ``,
+      `## 候选分支对比材料（共 ${candidates.length} 个）`,
+      sections.join('\n\n')
+    ].join('\n');
+
+    const run = await this.dispatchAgent(task.id, chosenJudge, judgePrompt, 'manual', undefined, {
+      ephemeralSession: true
+    });
+    return { run, judgeAgent: chosenJudge, candidates };
+  }
+
   async dispatchAgent(
     taskId: string,
     agentId: AgentId,
     instruction: string,
     trigger: RunRecord['trigger'] = 'manual',
-    onAccepted?: () => void
+    onAccepted?: () => void,
+    options?: { ephemeralSession?: boolean }
   ): Promise<RunRecord> {
     const rawTask = this.db.getTask(taskId);
     if (!rawTask) throw new Error(`Task not found: ${taskId}`);
@@ -162,23 +309,34 @@ export class WorkbenchOrchestrator {
     active.add(agentId);
     this.startingOrRunning.set(taskId, active);
     try {
-      let preparation = this.preparingWorkspaces.get(taskId);
-      if (!preparation) {
-        preparation = this.ensureTaskWorkspace(rawTask).finally(() => this.preparingWorkspaces.delete(taskId));
-        this.preparingWorkspaces.set(taskId, preparation);
+      if (!options?.ephemeralSession) {
+        const prepKey = rawTask.isolationMode === 'per_agent' ? `${taskId}:${agentId}` : taskId;
+        let preparation = this.preparingWorkspaces.get(prepKey);
+        if (!preparation) {
+          preparation = this.ensureAgentWorkspace(rawTask, agentId).finally(() => this.preparingWorkspaces.delete(prepKey));
+          this.preparingWorkspaces.set(prepKey, preparation);
+        }
+        await preparation;
+      } else if (!fs.statSync(rawTask.repoPath, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error('项目目录不可用，无法发起对比评审。');
       }
-      await preparation;
       const task = this.db.getTask(taskId)!;
       this.checkDispatch(task, agentId, trigger);
       onAccepted?.();
-      return this.startRun(task, agentId, instruction, trigger);
+      return this.startRun(task, agentId, instruction, trigger, Boolean(options?.ephemeralSession));
     } catch (err) {
       this.releaseAgent(taskId, agentId);
       throw err;
     }
   }
 
-  private startRun(task: TaskRecord, agentId: AgentId, instruction: string, trigger: RunRecord['trigger']): RunRecord {
+  private startRun(
+    task: TaskRecord,
+    agentId: AgentId,
+    instruction: string,
+    trigger: RunRecord['trigger'],
+    ephemeralSession = false
+  ): RunRecord {
     const taskId = task.id;
     const updatedTask = this.db.updateTask(taskId, {
       status: 'in_progress',
@@ -194,19 +352,23 @@ export class WorkbenchOrchestrator {
       (updatedTask.projectId ? this.db.getProject(updatedTask.projectId) : null) ??
       this.db.findProjectByRepoPath(updatedTask.repoPath);
 
-    const workingDir = updatedTask.worktreePath ?? updatedTask.repoPath;
-    const repoGitDir = updatedTask.branchName ? path.join(path.resolve(updatedTask.repoPath), '.git') : null;
-    const previousSessionId = this.db.getLatestSessionId(taskId, agentId, workingDir);
+    const agentWs = updatedTask.isolationMode === 'per_agent' ? updatedTask.agentWorkspaces[agentId] : undefined;
+    const workingDir = ephemeralSession
+      ? updatedTask.repoPath
+      : (agentWs?.worktreePath ?? updatedTask.worktreePath ?? updatedTask.repoPath);
+    const effectiveBranch = ephemeralSession ? null : (agentWs?.branchName ?? updatedTask.branchName);
+    const repoGitDir = effectiveBranch ? path.join(path.resolve(updatedTask.repoPath), '.git') : null;
+    const previousSessionId = ephemeralSession ? null : this.db.getLatestSessionId(taskId, agentId, workingDir);
 
     const fullPrompt = buildAgentPrompt({
-      task: updatedTask,
+      task: { ...updatedTask, branchName: effectiveBranch },
       agentId,
       instruction,
       recentMessages,
       artifacts,
       mcpUrl,
       busCliPath: this.busCliPath,
-      verifyCommand: project?.verifyCommand ?? null,
+      verifyCommand: ephemeralSession ? null : (project?.verifyCommand ?? null),
       resumedSession: Boolean(previousSessionId)
     });
 
@@ -243,7 +405,8 @@ export class WorkbenchOrchestrator {
       previousSessionId,
       mcpUrl,
       settings,
-      busToken
+      busToken,
+      ephemeralSession
     ).catch((err: unknown) => {
       const reason = err instanceof Error ? err.message : String(err);
       const failed = this.db.updateRun(run.id, { status: 'failed', errorText: reason, endedAt: new Date().toISOString() });
@@ -268,7 +431,8 @@ export class WorkbenchOrchestrator {
     previousSessionId: string | null,
     mcpUrl: string,
     settings: ReturnType<WorkbenchDB['getSettings']>,
-    busToken: string
+    busToken: string,
+    ephemeralSession = false
   ): Promise<void> {
     const beforeMsgCount = this.db.countMessages(task.id, agentId);
 
@@ -295,6 +459,7 @@ export class WorkbenchOrchestrator {
         this.bus.publish({ type: 'run:log', entry });
       },
       onSessionId: (sessionId) => {
+        if (ephemeralSession) return;
         const updatedRun = this.db.updateRun(run.id, { sessionId });
         if (updatedRun) this.bus.publish({ type: 'run:updated', run: updatedRun });
       },
@@ -329,7 +494,7 @@ export class WorkbenchOrchestrator {
       status: finalStatus,
       modelUsed: finalModel,
       billingMode: finalCost.billingMode,
-      sessionId: result.sessionId,
+      sessionId: ephemeralSession ? null : result.sessionId,
       exitCode: result.exitCode,
       summary: result.summary.slice(0, 2000),
       errorText: finalStatus === 'failed' || finalStatus === 'timeout' ? result.summary.slice(0, 1000) : null,
@@ -353,12 +518,22 @@ export class WorkbenchOrchestrator {
     if (finalStatus === 'failed' || finalStatus === 'timeout') {
       const nextFailures = latestTask.failureCount + 1;
       const tripped = nextFailures >= settings.maxConsecutiveFailures;
+      const shouldHalt = tripped && latestTask.status === 'in_progress';
+      const haltReason = `触发连续失败熔断（${nextFailures}/${settings.maxConsecutiveFailures}）：${agentId} 执行${finalStatus === 'timeout' ? '超时' : '失败'}，请检查日志后决定是否重试。`;
       const updated = this.db.updateTask(task.id, {
         failureCount: nextFailures,
-        status: tripped && latestTask.status === 'in_progress' ? 'halted' : latestTask.status,
-        pendingApprovalReason: tripped && latestTask.status === 'in_progress'
-          ? `触发连续失败熔断（${nextFailures}/${settings.maxConsecutiveFailures}）：${agentId} 执行失败，请检查日志后决定是否重试。`
-          : latestTask.pendingApprovalReason
+        status: shouldHalt ? 'halted' : latestTask.status,
+        pendingApprovalReason: shouldHalt ? haltReason : latestTask.pendingApprovalReason,
+        pendingApproval: shouldHalt
+          ? {
+              category: 'circuit_fail',
+              title: '触发连续失败熔断',
+              reason: haltReason,
+              requestedBy: 'system',
+              options: ['重置失败计数并继续执行', '暂停任务，人工排查日志'],
+              createdAt: new Date().toISOString()
+            }
+          : latestTask.pendingApproval
       })!;
       this.bus.publish({ type: 'task:updated', task: updated });
       const msg = this.db.createMessage({
@@ -415,9 +590,12 @@ export class WorkbenchOrchestrator {
     const settings = this.db.getSettings();
     const isFromHuman = msg.fromAgent === 'human';
 
-    // Agent -> Agent automatic wakeups respect autoWakeup & terminal/halted states;
+    // Agent -> Agent automatic wakeups respect autoWakeup, isolationMode & terminal/halted states;
     // explicit Human -> Agent dispatches from the console always wake the targeted agent(s).
     if (!isFromHuman) {
+      if (task.isolationMode === 'per_agent') {
+        return { wokenAgents: [], skippedReason: '独立工作树模式下已关闭 Agent 间自动互相唤醒，防止并行/赛马循环互聊' };
+      }
       if (!settings.autoWakeup) return { wokenAgents: [], skippedReason: '已关闭自动唤醒' };
       if (!this.canWake(task)) {
         return { wokenAgents: [], skippedReason: `任务状态为 ${task.status}，已拦截 Agent 自动唤醒` };
@@ -444,9 +622,18 @@ export class WorkbenchOrchestrator {
     if (isAgentToAgent) {
       const nextHops = task.hopCount + 1;
       if (nextHops > task.maxHops) {
+        const hopReason = `触发防死循环熔断：Agent 间已连续接力 ${task.hopCount}/${task.maxHops} 轮（最新：${msg.fromAgent} → ${msg.toAgent}）。请在审批栏选择「放行(+4轮)」或人工接管。`;
         const halted = this.db.updateTask(taskId, {
           status: 'waiting_approval',
-          pendingApprovalReason: `触发防死循环熔断：Agent 间已连续接力 ${task.hopCount}/${task.maxHops} 轮（最新：${msg.fromAgent} → ${msg.toAgent}）。请在审批栏选择「放行(+4轮)」或人工接管。`
+          pendingApprovalReason: hopReason,
+          pendingApproval: {
+            category: 'circuit_hop',
+            title: '触发防死循环熔断',
+            reason: hopReason,
+            requestedBy: 'system',
+            options: ['批准继续 (+4 轮)', '停止接力并人工接管'],
+            createdAt: new Date().toISOString()
+          }
         })!;
         this.bus.publish({ type: 'task:updated', task: halted });
         const alertMsg = this.db.createMessage({
@@ -529,7 +716,12 @@ export class WorkbenchOrchestrator {
     const task = this.db.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (task.status !== 'waiting_approval' && task.status !== 'halted') throw new Error('当前任务没有待处理的审批。');
-    const target = resumeAgent ?? task.leadAgent;
+    const requestedAgent = task.pendingApproval?.requestedBy;
+    const defaultResume: AgentId =
+      requestedAgent === 'codex' || requestedAgent === 'antigravity' || requestedAgent === 'deepseek'
+        ? requestedAgent
+        : task.leadAgent;
+    const target = resumeAgent ?? defaultResume;
     if (decision === 'approve' && !this.db.getSettings().agents[target]?.enabled) throw new Error(`${target} 已停用。`);
 
     const nextMaxHops = decision === 'approve' && task.hopCount >= task.maxHops ? task.maxHops + 4 : task.maxHops;
@@ -537,7 +729,8 @@ export class WorkbenchOrchestrator {
       status: decision === 'approve' ? 'in_progress' : 'blocked',
       failureCount: 0,
       maxHops: nextMaxHops,
-      pendingApprovalReason: null
+      pendingApprovalReason: null,
+      pendingApproval: null
     })!;
     this.bus.publish({ type: 'task:updated', task: updated });
 

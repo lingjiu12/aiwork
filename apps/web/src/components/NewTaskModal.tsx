@@ -3,6 +3,7 @@ import { X, Rocket, GitBranch, FolderGit2, SlidersHorizontal, Terminal } from 'l
 import type {
   AgentId,
   AgentRuntimeInfo,
+  IsolationMode,
   ProjectWithStatus,
   TaskModelOverrides,
   WorkbenchSettings,
@@ -21,6 +22,7 @@ interface Props {
     description: string;
     repoPath: string;
     workflowMode: WorkflowMode;
+    isolationMode: IsolationMode;
     assignedAgents: AgentId[];
     leadAgent: AgentId;
     modelOverrides: TaskModelOverrides;
@@ -51,6 +53,9 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
   const [repoPath, setRepoPath] = useState(initialProject?.repoPath ?? settings.defaultRepoPath);
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>(
     initialProject?.defaultWorkflowMode ?? 'plan_code_review'
+  );
+  const [isolationMode, setIsolationMode] = useState<IsolationMode>(
+    initialProject?.defaultWorkflowMode === 'parallel_split' ? 'per_agent' : 'shared'
   );
   const [assignedAgents, setAssignedAgents] = useState<AgentId[]>(['antigravity', 'codex', 'deepseek']);
   const [leadAgent, setLeadAgent] = useState<AgentId>(initialProject?.defaultLeadAgent ?? 'antigravity');
@@ -108,6 +113,7 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
         description: description.trim(),
         repoPath: repoPath.trim() || settings.defaultRepoPath,
         workflowMode,
+        isolationMode,
         assignedAgents,
         leadAgent,
         modelOverrides: cleanedOverrides,
@@ -220,7 +226,10 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                 <button
                   type="button"
                   key={m.id}
-                  onClick={() => setWorkflowMode(m.id)}
+                  onClick={() => {
+                    setWorkflowMode(m.id);
+                    if (m.id === 'parallel_split') setIsolationMode('per_agent');
+                  }}
                   className={`rounded-xl border p-3 text-left transition ${
                     workflowMode === m.id
                       ? 'border-indigo-500 bg-indigo-500/15 text-zinc-100'
@@ -231,6 +240,44 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                   <div className="mt-1 text-[11px] leading-relaxed text-zinc-400">{m.desc}</div>
                 </button>
               ))}
+            </div>
+          </div>
+
+          {/* Worktree Isolation Mode */}
+          <div>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="text-xs font-medium text-zinc-300">工作树隔离方式</label>
+              <span className="text-[10px] text-zinc-500">任务创建后不可切换</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setIsolationMode('shared')}
+                className={`rounded-xl border p-3 text-left transition ${
+                  isolationMode === 'shared'
+                    ? 'border-indigo-500 bg-indigo-500/15 text-zinc-100'
+                    : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
+                }`}
+              >
+                <div className="text-xs font-semibold">共享工作树（接力协作）</div>
+                <div className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+                  所有 Agent 共享同一任务分支，适合 Plan → Code → Review 接力。
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsolationMode('per_agent')}
+                className={`rounded-xl border p-3 text-left transition ${
+                  isolationMode === 'per_agent'
+                    ? 'border-emerald-500 bg-emerald-500/15 text-zinc-100'
+                    : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
+                }`}
+              >
+                <div className="text-xs font-semibold">按 Agent 独立工作树（并行 / 赛马）</div>
+                <div className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+                  每位 Agent 独占一条独立分支，物理防冲突，支持 AI 对比评审与分步合并。
+                </div>
+              </button>
             </div>
           </div>
 
@@ -261,7 +308,11 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
 
             <div className="space-y-4">
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-zinc-300">首棒负责 Agent（Lead）</label>
+                <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                  {isolationMode === 'per_agent' && assignedAgents.length > 1
+                    ? '默认主责 Agent（并行模式会同时启动全部已选）'
+                    : '首棒负责 Agent（Lead）'}
+                </label>
                 <select
                   value={leadAgent}
                   onChange={(e) => setLeadAgent(e.target.value as AgentId)}
@@ -297,7 +348,9 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                   onChange={(e) => setAutoStart(e.target.checked)}
                   className="rounded border-zinc-700 bg-zinc-950 accent-indigo-500"
                 />
-                创建后立即启动首棒 Agent
+                {isolationMode === 'per_agent' && assignedAgents.length > 1
+                  ? '创建后立即并行启动全部已选 Agent'
+                  : '创建后立即启动首棒 Agent'}
               </label>
             </div>
           </div>

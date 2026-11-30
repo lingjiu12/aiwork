@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentId,
+  AgentWorkspaceRecord,
+  ApprovalRequestInfo,
   ArtifactRecord,
   BillingAgentSummary,
   BillingMode,
@@ -12,14 +14,18 @@ import type {
   BillingSummaryResponse,
   BillingTaskSummary,
   FileLeaseRecord,
+  IsolationMode,
   MessageRecord,
   ParticipantId,
   ProjectRecord,
   RunLogEntry,
+  RunLogQuery,
+  RunLogsPageResponse,
   RunRecord,
   TaskModelOverrides,
   TaskRecord,
   TaskStatus,
+  VerificationResult,
   WorkbenchSettings,
   WorkflowMode
 } from '../types.js';
@@ -110,6 +116,7 @@ export class WorkbenchDB {
         description TEXT NOT NULL,
         repo_path TEXT NOT NULL,
         workflow_mode TEXT NOT NULL,
+        isolation_mode TEXT NOT NULL DEFAULT 'shared',
         assigned_agents TEXT NOT NULL,
         lead_agent TEXT NOT NULL,
         model_overrides TEXT NOT NULL DEFAULT '{}',
@@ -117,10 +124,13 @@ export class WorkbenchDB {
         branch_name TEXT,
         worktree_path TEXT,
         base_branch TEXT,
+        agent_workspaces_json TEXT NOT NULL DEFAULT '{}',
         hop_count INTEGER NOT NULL DEFAULT 0,
         max_hops INTEGER NOT NULL DEFAULT 6,
         failure_count INTEGER NOT NULL DEFAULT 0,
         pending_approval_reason TEXT,
+        pending_approval_json TEXT,
+        last_verify_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -221,13 +231,25 @@ export class WorkbenchDB {
     if (!existing.has('model_overrides')) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN model_overrides TEXT NOT NULL DEFAULT '{}';");
     }
+    if (!existing.has('pending_approval_json')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN pending_approval_json TEXT;');
+    }
+    if (!existing.has('last_verify_json')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN last_verify_json TEXT;');
+    }
+    if (!existing.has('isolation_mode')) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN isolation_mode TEXT NOT NULL DEFAULT 'shared';");
+    }
+    if (!existing.has('agent_workspaces_json')) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN agent_workspaces_json TEXT NOT NULL DEFAULT '{}';");
+    }
   }
 
   private ensureDefaultProject(): void {
     const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM projects').get() as { cnt: number };
     if (row.cnt > 0) return;
     const settings = this.getSettings();
-    const defaultPath = settings.defaultRepoPath || 'D:\\aiwork';
+    const defaultPath = settings.defaultRepoPath || process.cwd();
     const baseName = path.basename(defaultPath) || '默认项目';
     this.createProject({
       name: baseName,
@@ -501,6 +523,7 @@ export class WorkbenchDB {
     description: string;
     repoPath: string;
     workflowMode: WorkflowMode;
+    isolationMode?: IsolationMode;
     assignedAgents: AgentId[];
     leadAgent: AgentId;
     modelOverrides?: TaskModelOverrides;
@@ -509,6 +532,7 @@ export class WorkbenchDB {
     const now = new Date().toISOString();
     const id = `task-${crypto.randomBytes(4).toString('hex')}`;
     const maxHops = input.maxHops ?? this.getSettings().maxAgentHops;
+    const isolationMode: IsolationMode = input.isolationMode === 'per_agent' ? 'per_agent' : 'shared';
     const matchedProjectId = input.projectId ?? this.findProjectByRepoPath(input.repoPath)?.id ?? null;
     const cleanOverrides: TaskModelOverrides = {};
     for (const [k, v] of Object.entries(input.modelOverrides ?? {})) {
@@ -517,9 +541,9 @@ export class WorkbenchDB {
     this.db
       .prepare(
         `INSERT INTO tasks (
-          id, project_id, title, description, repo_path, workflow_mode, assigned_agents, lead_agent,
-          model_overrides, status, hop_count, max_hops, failure_count, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, 0, ?, ?)`
+          id, project_id, title, description, repo_path, workflow_mode, isolation_mode, assigned_agents, lead_agent,
+          model_overrides, status, agent_workspaces_json, hop_count, max_hops, failure_count, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '{}', 0, ?, 0, ?, ?)`
       )
       .run(
         id,
@@ -528,6 +552,7 @@ export class WorkbenchDB {
         input.description,
         input.repoPath,
         input.workflowMode,
+        isolationMode,
         JSON.stringify(input.assignedAgents),
         input.leadAgent,
         JSON.stringify(cleanOverrides),
@@ -547,6 +572,30 @@ export class WorkbenchDB {
     } catch {
       modelOverrides = {};
     }
+    let pendingApproval: ApprovalRequestInfo | null = null;
+    try {
+      if (row.pending_approval_json) {
+        pendingApproval = JSON.parse(String(row.pending_approval_json)) as ApprovalRequestInfo;
+      }
+    } catch {
+      pendingApproval = null;
+    }
+    let lastVerification: VerificationResult | null = null;
+    try {
+      if (row.last_verify_json) {
+        lastVerification = JSON.parse(String(row.last_verify_json)) as VerificationResult;
+      }
+    } catch {
+      lastVerification = null;
+    }
+    let agentWorkspaces: Partial<Record<AgentId, AgentWorkspaceRecord>> = {};
+    try {
+      if (row.agent_workspaces_json) {
+        agentWorkspaces = JSON.parse(String(row.agent_workspaces_json)) as Partial<Record<AgentId, AgentWorkspaceRecord>>;
+      }
+    } catch {
+      agentWorkspaces = {};
+    }
     return {
       id: String(row.id),
       projectId: row.project_id ? String(row.project_id) : null,
@@ -554,6 +603,7 @@ export class WorkbenchDB {
       description: String(row.description),
       repoPath: String(row.repo_path),
       workflowMode: row.workflow_mode as WorkflowMode,
+      isolationMode: (row.isolation_mode === 'per_agent' ? 'per_agent' : 'shared') as IsolationMode,
       assignedAgents: JSON.parse(String(row.assigned_agents)) as AgentId[],
       leadAgent: row.lead_agent as AgentId,
       modelOverrides,
@@ -561,10 +611,13 @@ export class WorkbenchDB {
       branchName: row.branch_name ? String(row.branch_name) : null,
       worktreePath: row.worktree_path ? String(row.worktree_path) : null,
       baseBranch: row.base_branch ? String(row.base_branch) : null,
+      agentWorkspaces,
       hopCount: Number(row.hop_count),
       maxHops: Number(row.max_hops),
       failureCount: Number(row.failure_count),
       pendingApprovalReason: row.pending_approval_reason ? String(row.pending_approval_reason) : null,
+      pendingApproval,
+      lastVerification,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at)
     };
@@ -594,10 +647,13 @@ export class WorkbenchDB {
         | 'branchName'
         | 'worktreePath'
         | 'baseBranch'
+        | 'agentWorkspaces'
         | 'hopCount'
         | 'maxHops'
         | 'failureCount'
         | 'pendingApprovalReason'
+        | 'pendingApproval'
+        | 'lastVerification'
         | 'assignedAgents'
         | 'leadAgent'
         | 'modelOverrides'
@@ -606,7 +662,13 @@ export class WorkbenchDB {
   ): TaskRecord | null {
     const current = this.getTask(id);
     if (!current) return null;
-    const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    const clearApproval = patch.pendingApprovalReason === null && patch.pendingApproval === undefined;
+    const next = {
+      ...current,
+      ...patch,
+      ...(clearApproval ? { pendingApproval: null } : {}),
+      updatedAt: new Date().toISOString()
+    };
     this.db
       .prepare(
         `UPDATE tasks SET
@@ -615,10 +677,13 @@ export class WorkbenchDB {
           branch_name = ?,
           worktree_path = ?,
           base_branch = ?,
+          agent_workspaces_json = ?,
           hop_count = ?,
           max_hops = ?,
           failure_count = ?,
           pending_approval_reason = ?,
+          pending_approval_json = ?,
+          last_verify_json = ?,
           assigned_agents = ?,
           lead_agent = ?,
           model_overrides = ?,
@@ -631,10 +696,13 @@ export class WorkbenchDB {
         next.branchName,
         next.worktreePath,
         next.baseBranch,
+        JSON.stringify(next.agentWorkspaces ?? {}),
         next.hopCount,
         next.maxHops,
         next.failureCount,
         next.pendingApprovalReason,
+        next.pendingApproval ? JSON.stringify(next.pendingApproval) : null,
+        next.lastVerification ? JSON.stringify(next.lastVerification) : null,
         JSON.stringify(next.assignedAgents),
         next.leadAgent,
         JSON.stringify(next.modelOverrides ?? {}),
@@ -1021,15 +1089,8 @@ export class WorkbenchDB {
     return { id, ...input, timestamp };
   }
 
-  listRunLogs(taskId: string, runId?: string, limit = 400): RunLogEntry[] {
-    const rows = runId
-      ? (this.db
-          .prepare('SELECT * FROM run_logs WHERE run_id = ? ORDER BY timestamp ASC LIMIT ?')
-          .all(runId, limit) as Record<string, unknown>[])
-      : (this.db
-          .prepare('SELECT * FROM run_logs WHERE task_id = ? ORDER BY timestamp ASC LIMIT ?')
-          .all(taskId, limit) as Record<string, unknown>[]);
-    return rows.map((row) => ({
+  private mapRunLog(row: Record<string, unknown>): RunLogEntry {
+    return {
       id: String(row.id),
       runId: String(row.run_id),
       taskId: String(row.task_id),
@@ -1037,7 +1098,75 @@ export class WorkbenchDB {
       stream: row.stream as RunLogEntry['stream'],
       text: String(row.text),
       timestamp: String(row.timestamp)
-    }));
+    };
+  }
+
+  listRunLogs(taskId: string, runId?: string, limit = 400): RunLogEntry[] {
+    const rows = runId
+      ? (this.db
+          .prepare('SELECT * FROM run_logs WHERE run_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?')
+          .all(runId, limit) as Record<string, unknown>[])
+      : (this.db
+          .prepare('SELECT * FROM run_logs WHERE task_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?')
+          .all(taskId, limit) as Record<string, unknown>[]);
+    return rows.reverse().map((row) => this.mapRunLog(row));
+  }
+
+  queryRunLogs(runId: string, query: RunLogQuery = {}): RunLogsPageResponse {
+    const limit = Math.min(500, Math.max(1, Math.trunc(query.limit ?? 200)));
+    const totalRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM run_logs WHERE run_id = ?')
+      .get(runId) as { cnt: number };
+    const totalCount = Number(totalRow?.cnt ?? 0);
+
+    const conditions = ['run_id = ?'];
+    const baseParams: (string | number)[] = [runId];
+    if (query.stream) {
+      conditions.push('stream = ?');
+      baseParams.push(query.stream);
+    }
+    const search = query.search?.trim();
+    if (search) {
+      const escaped = search.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
+      conditions.push("LOWER(text) LIKE ? ESCAPE '\\'");
+      baseParams.push(`%${escaped}%`);
+    }
+
+    const filterWhere = conditions.join(' AND ');
+    const matchingRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM run_logs WHERE ${filterWhere}`)
+      .get(...baseParams) as { cnt: number };
+    const matchingCount = Number(matchingRow?.cnt ?? 0);
+
+    let cursorClause = '';
+    const pageParams = [...baseParams];
+    if (query.before) {
+      const cursor = this.db
+        .prepare('SELECT timestamp, rowid FROM run_logs WHERE run_id = ? AND id = ?')
+        .get(runId, query.before) as { timestamp: string; rowid: number } | undefined;
+      if (!cursor) {
+        return { runId, logs: [], olderLogs: false, totalCount, matchingCount };
+      }
+      cursorClause = ' AND (timestamp < ? OR (timestamp = ? AND rowid < ?))';
+      pageParams.push(cursor.timestamp, cursor.timestamp, cursor.rowid);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM run_logs WHERE ${filterWhere}${cursorClause}
+         ORDER BY timestamp DESC, rowid DESC LIMIT ?`
+      )
+      .all(...pageParams, limit + 1) as Record<string, unknown>[];
+
+    const olderLogs = rows.length > limit;
+    const pageRows = olderLogs ? rows.slice(0, limit) : rows;
+    return {
+      runId,
+      logs: pageRows.reverse().map((row) => this.mapRunLog(row)),
+      olderLogs,
+      totalCount,
+      matchingCount
+    };
   }
 
   reservePaths(input: {

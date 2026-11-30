@@ -314,6 +314,20 @@ export function classifyAgentJsonEvent(
     return { stream: 'stderr', text: `[turn.failed] ${errMsg}`, assistantText: errMsg, resultStatus: 'error' };
   }
 
+  if (eventType === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+    const su = obj.step_update as Record<string, unknown>;
+    if (su.step_type === 'agent_response' && su.state === 'ACTIVE' && typeof su.text_delta === 'string') {
+      return { stream: 'stdout', text: '', skipLog: true };
+    }
+    if (su.step_type === 'tool') {
+      const toolName = String(su.tool_name ?? 'tool');
+      const state = String(su.state ?? '');
+      if (state === 'ACTIVE') return { stream: 'tool', text: `[agy tool] ${toolName} ...` };
+      const dur = typeof su.duration_seconds === 'number' ? ` (${su.duration_seconds.toFixed(1)}s)` : '';
+      return { stream: 'tool', text: `[agy tool done] ${toolName}${dur}` };
+    }
+  }
+
   if (eventType === 'item.completed' && obj.item && typeof obj.item === 'object') {
     const item = obj.item as Record<string, unknown>;
     if (item.type === 'agent_message' && typeof item.text === 'string') {
@@ -364,12 +378,18 @@ export function buildAgentPrompt(params: {
     .map((a) => `- ${a.id} | ${a.kind} | ${a.title} (by ${a.author})`)
     .join('\n');
 
+  const perAgentRule =
+    task.isolationMode === 'per_agent'
+      ? `重要：本任务为【按 Agent 独立工作树】模式，你在专属分支中独立工作。完成实现与验证后只需向 \`human\` 汇报结果，**不要给其他队友发送 \`send_message\`**（避免并行/赛马任务互相干扰）。`
+      : '';
+
   if (resumedSession) {
     return [
       `[续接会话 · 任务 ${task.id} · 角色 ${agentId}]`,
       ``,
       `## 本次新指令（优先以本轮指令为准，勿重复执行已完成的历史步骤）`,
       instruction,
+      perAgentRule ? `\n${perAgentRule}` : '',
       msgSummary ? `\n## 最近协作消息\n${msgSummary}` : '',
       artSummary ? `\n## 共享黑板产物索引\n${artSummary}` : '',
       ``,
@@ -387,6 +407,7 @@ export function buildAgentPrompt(params: {
     ``,
     `## 本次指令`,
     instruction,
+    perAgentRule ? `\n## 独立分支铁律\n${perAgentRule}` : '',
     ``,
     `## 原始任务需求`,
     task.description,
@@ -401,7 +422,7 @@ export function buildAgentPrompt(params: {
     `   - \`send_message(task_id="${task.id}", from_agent="${agentId}", to_agent="codex|antigravity|deepseek|human", content=...)\``,
     `   - \`reserve_paths(task_id="${task.id}", agent_id="${agentId}", paths=[...])\``,
     `   - \`update_task_status(task_id="${task.id}", agent_id="${agentId}", status="ready_for_merge|blocked", note=...)\``,
-    `   - \`request_human_approval(task_id="${task.id}", agent_id="${agentId}", reason=...)\``,
+    `   - \`request_human_approval(task_id="${task.id}", agent_id="${agentId}", reason=..., category="permission|decision|budget|other", title=..., command=..., target_paths=[...], options=[...])\``,
     `2. 如果当前运行环境未启用 MCP，可直接执行命令行总线兜底：`,
     `   \`node "${busCliPath}" send --task ${task.id} --from ${agentId} --to <target> --msg "<精简消息>"\``,
     `   \`node "${busCliPath}" artifact --task ${task.id} --author ${agentId} --kind spec --title "<标题>" --content "<内容>"\``,

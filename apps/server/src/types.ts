@@ -20,7 +20,48 @@ export type TaskStatus =
   | 'halted';
 
 export type WorkflowMode = 'direct' | 'plan_code_review' | 'parallel_split';
+export type IsolationMode = 'shared' | 'per_agent';
 export type TaskModelOverrides = Partial<Record<AgentId, string | null>>;
+
+export interface AgentWorkspaceRecord {
+  agentId: AgentId;
+  worktreePath: string;
+  branchName: string | null;
+  baseBranch: string | null;
+  status: 'active' | 'merged' | 'discarded';
+  lastVerification?: VerificationResult | null;
+}
+
+export type ApprovalCategory =
+  | 'permission'
+  | 'decision'
+  | 'circuit_hop'
+  | 'circuit_fail'
+  | 'budget'
+  | 'other';
+
+export interface ApprovalRequestInfo {
+  category: ApprovalCategory;
+  title: string;
+  reason: string;
+  requestedBy: ParticipantId;
+  command?: string | null;
+  targetPaths?: string[];
+  options?: string[];
+  createdAt: string;
+}
+
+export interface VerificationResult {
+  id: string;
+  command: string;
+  workingDir: string;
+  status: 'passed' | 'failed' | 'timeout';
+  exitCode: number | null;
+  durationMs: number;
+  output: string;
+  artifactId: string | null;
+  ranAt: string;
+}
 
 export interface ProjectRecord {
   id: string;
@@ -69,6 +110,7 @@ export interface TaskRecord {
   description: string;
   repoPath: string;
   workflowMode: WorkflowMode;
+  isolationMode: IsolationMode;
   assignedAgents: AgentId[];
   leadAgent: AgentId;
   modelOverrides: TaskModelOverrides;
@@ -76,10 +118,13 @@ export interface TaskRecord {
   branchName: string | null;
   worktreePath: string | null;
   baseBranch: string | null;
+  agentWorkspaces: Partial<Record<AgentId, AgentWorkspaceRecord>>;
   hopCount: number;
   maxHops: number;
   failureCount: number;
   pendingApprovalReason: string | null;
+  pendingApproval: ApprovalRequestInfo | null;
+  lastVerification: VerificationResult | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -204,14 +249,31 @@ export interface BillingRunQuery {
   search?: string;
 }
 
+export type RunLogStream = 'stdout' | 'stderr' | 'tool' | 'assistant' | 'system';
+
 export interface RunLogEntry {
   id: string;
   runId: string;
   taskId: string;
   agentId: AgentId;
-  stream: 'stdout' | 'stderr' | 'tool' | 'assistant' | 'system';
+  stream: RunLogStream;
   text: string;
   timestamp: string;
+}
+
+export interface RunLogQuery {
+  before?: string;
+  limit?: number;
+  stream?: RunLogStream;
+  search?: string;
+}
+
+export interface RunLogsPageResponse {
+  runId: string;
+  logs: RunLogEntry[];
+  olderLogs: boolean;
+  totalCount: number;
+  matchingCount: number;
 }
 
 export interface FileLeaseRecord {

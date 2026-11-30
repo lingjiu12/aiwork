@@ -6,12 +6,16 @@ import type {
   BillingSummaryResponse,
   DiffReport,
   HealthResponse,
+  IsolationMode,
   ParticipantId,
   ProjectWithStatus,
+  RunLogQuery,
+  RunLogsPageResponse,
   ServerEvent,
   TaskDetailResponse,
   TaskModelOverrides,
   TaskRecord,
+  VerificationResult,
   WorkbenchSettings,
   WorkflowMode
 } from './types';
@@ -81,6 +85,7 @@ export const api = {
     description: string;
     repoPath: string;
     workflowMode: WorkflowMode;
+    isolationMode?: IsolationMode;
     assignedAgents: AgentId[];
     leadAgent: AgentId;
     modelOverrides?: TaskModelOverrides;
@@ -106,6 +111,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ agentId, instruction })
     }),
+  getRunLogs: (runId: string, query: RunLogQuery = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.before) params.set('before', query.before);
+    if (query.limit) params.set('limit', String(query.limit));
+    if (query.stream) params.set('stream', query.stream);
+    if (query.search?.trim()) params.set('search', query.search.trim());
+    const qs = params.toString();
+    return request<RunLogsPageResponse>(`/api/runs/${runId}/logs${qs ? `?${qs}` : ''}`, { signal });
+  },
   cancelRun: (runId: string) =>
     request<{ ok: boolean }>(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' }),
   resolveApproval: (taskId: string, decision: 'approve' | 'reject', note: string, resumeAgent?: AgentId) =>
@@ -120,14 +134,37 @@ export const api = {
     kind: ArtifactRecord['kind'];
     content: string;
   }) => request<{ artifact: ArtifactRecord }>('/api/bus/artifact', { method: 'POST', body: JSON.stringify(payload) }),
-  getDiff: (taskId: string, signal?: AbortSignal) => request<DiffReport>(`/api/tasks/${taskId}/diff`, { signal }),
-  mergeTask: (taskId: string, commitMessage?: string) =>
+  getDiff: (taskId: string, signal?: AbortSignal, agentId?: AgentId) =>
+    request<DiffReport>(
+      agentId ? `/api/tasks/${taskId}/diff?agentId=${encodeURIComponent(agentId)}` : `/api/tasks/${taskId}/diff`,
+      { signal }
+    ),
+  verifyTask: (taskId: string, command?: string, agentId?: AgentId) =>
+    request<{ ok: boolean; verification: VerificationResult; artifact: ArtifactRecord; task: TaskRecord }>(
+      `/api/tasks/${taskId}/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(command?.trim() ? { command: command.trim() } : {}),
+          ...(agentId ? { agentId } : {})
+        })
+      }
+    ),
+  compareTaskBranches: (taskId: string, judgeAgent?: AgentId) =>
+    request<{ ok: boolean; judgeAgent: AgentId; candidates: AgentId[] }>(`/api/tasks/${taskId}/compare`, {
+      method: 'POST',
+      body: JSON.stringify(judgeAgent ? { judgeAgent } : {})
+    }),
+  mergeTask: (taskId: string, commitMessage?: string, agentId?: AgentId) =>
     request<{ ok: boolean; message: string; task: TaskRecord }>(`/api/tasks/${taskId}/merge`, {
       method: 'POST',
-      body: JSON.stringify({ commitMessage, cleanup: true })
+      body: JSON.stringify({ commitMessage, cleanup: true, ...(agentId ? { agentId } : {}) })
     }),
-  discardWorktree: (taskId: string) =>
-    request<{ ok: boolean; task: TaskRecord }>(`/api/tasks/${taskId}/discard`, { method: 'POST', body: '{}' }),
+  discardWorktree: (taskId: string, options?: { agentId?: AgentId; discardOthersExcept?: AgentId }) =>
+    request<{ ok: boolean; task: TaskRecord; discarded?: AgentId[] }>(`/api/tasks/${taskId}/discard`, {
+      method: 'POST',
+      body: JSON.stringify(options ?? {})
+    }),
   shutdownServer: (force = false) =>
     request<{ ok: boolean; cancelledRuns: number; message: string }>('/api/system/shutdown', {
       method: 'POST',

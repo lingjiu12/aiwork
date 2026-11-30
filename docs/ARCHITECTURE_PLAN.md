@@ -76,11 +76,11 @@
   - 本机同源校验 + 按次签发 `AIWORK_BUS_TOKEN` + `agy` / `dsh` 统一 stdio MCP 桥接
   - 三家统一同目录会话续接（含 `codex exec resume`）、续接增量 Prompt 与 `dsh` 结构化日志流细化分类
 
-### 阶段二：更强并行协作与自动化验收 — 规划中
-- [ ] **结构化权限/审批卡片**：细化 `request_human_approval` 的审批类型（风险操作、架构分歧、超预算继续等），在中控台展示更直观的上下文与 Diff 摘要，并支持桌面通知提醒
-- [ ] **一键验收门禁（Verify Runner）**：在合并前支持中控台直接执行项目配置的 `verifyCommand`，自动将构建/测试结果写入 `test_report` 产物并作为合并前置提示
-- [ ] **按 Agent 独立子 Worktree（赛马 / 真并行）**：为 `parallel_split` 提供可选的按 `(taskId, agentId)` 拆分子工作树能力，彻底消除同任务并发写文件风险，并在 Diff 页签支持按分支切换对比与分步合并
-- [ ] **运行日志分页与检索**：将 `run_logs` 从单次上限加载升级为按运行分片/倒序加载，支持大日志关键字搜索
+### 阶段二：更强并行协作与自动化验收 — 已完成
+- [x] **结构化权限/审批卡片 + 桌面通知**：扩展 `request_human_approval` 与双熔断器携带审批类别、待执行命令、涉及路径与快捷选项；中控台以结构化卡片呈现（默认放行给发起方 Agent），支持顶栏待审批计数跳转与浏览器桌面通知提醒
+- [x] **一键验收门禁（Verify Runner）**：在 Diff 页签新增验收门禁栏与 `POST /api/tasks/:id/verify`（任务级互斥 + 工作树校验 + 超时强杀进程树），结果持久化并自动写入共享黑板 `test_report` 产物，合并前联动提示验收状态
+- [x] **按 Agent 独立子 Worktree（赛马 / 真并行）+ AI 对比评审**：新增任务级 `isolationMode: 'per_agent'`（`.worktrees/<taskId>/<agentId>` 与 `aiwork/<taskId>/<agentId>`），支持独立 Diff 切换、按分支验收、分步合并/一键丢弃其余分支，以及 `POST /api/tasks/:id/compare` 新开干净只读评审会话让裁判 Agent 输出对比报告
+- [x] **运行日志分页与检索**：将 `run_logs` 升级为按 `runId` 懒加载（`GET /api/runs/:id/logs`），支持倒序游标向上翻页、按流类型过滤、转义关键词检索高亮与滚底开关
 
 ### 阶段三：复用沉淀与生态扩展 — 远期规划
 - [ ] **可复用任务模板与角色提示词**：允许保存常用的协作模板、审查清单与项目级提示词约束

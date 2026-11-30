@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
+  BellOff,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileCode2,
   FolderGit2,
   GitBranch,
@@ -16,20 +20,25 @@ import {
   Power,
   ReceiptText,
   RefreshCw,
+  Scale,
   Send,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Square,
   Terminal,
   Trash2,
   Wifi,
-  WifiOff
+  WifiOff,
+  XCircle
 } from 'lucide-react';
 import { api, connectEventStream } from './api';
 import { AgentOverview } from './components/AgentOverview';
+import { ApprovalCard } from './components/ApprovalCard';
 import { BillingPage, formatDuration, formatMoney, formatTokens } from './components/BillingPage';
 import { NewTaskModal } from './components/NewTaskModal';
 import { ProjectsModal } from './components/ProjectsModal';
+import { RunLogsPane } from './components/RunLogsPane';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import type {
   AgentId,
@@ -41,6 +50,7 @@ import type {
   HealthResponse,
   ParticipantId,
   ProjectWithStatus,
+  RunLogEntry,
   TaskDetailResponse,
   TaskRecord,
   TaskStatus,
@@ -107,24 +117,92 @@ export default function App() {
   // Composer state
   const [targetAgent, setTargetAgent] = useState<ParticipantId>('codex');
   const [messageText, setMessageText] = useState('');
-  const [approvalNote, setApprovalNote] = useState('');
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [verifyCommandInput, setVerifyCommandInput] = useState('');
+  const [verifyingTaskId, setVerifyingTaskId] = useState<string | null>(null);
+  const [showVerifyOutput, setShowVerifyOutput] = useState(false);
+  const [selectedDiffAgent, setSelectedDiffAgent] = useState<AgentId | null>(null);
+  const [judgeAgent, setJudgeAgent] = useState<AgentId>('antigravity');
+  const [comparingTaskId, setComparingTaskId] = useState<string | null>(null);
+  const [desktopNotify, setDesktopNotify] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('aiwork:desktop-notify');
+      if (saved === '1') return typeof Notification !== 'undefined' && Notification.permission === 'granted';
+      if (saved === '0') return false;
+      return typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    } catch {
+      return false;
+    }
+  });
   const [newArtTitle, setNewArtTitle] = useState('');
   const [newArtKind, setNewArtKind] = useState<ArtifactRecord['kind']>('spec');
   const [newArtContent, setNewArtContent] = useState('');
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const logsEndRef = useRef<HTMLDivElement>(null);
+  const liveLogListeners = useRef(new Set<(entry: RunLogEntry) => void>());
+  const registerLogListener = useCallback((listener: (entry: RunLogEntry) => void) => {
+    liveLogListeners.current.add(listener);
+    return () => {
+      liveLogListeners.current.delete(listener);
+    };
+  }, []);
   const runtimePending = useRef(false);
   const diffRequest = useRef<AbortController | null>(null);
   const displayedDiffTask = useRef<string | null>(null);
   const billingRequest = useRef<AbortController | null>(null);
+  const taskStatusRef = useRef<Map<string, TaskStatus>>(new Map());
+  const desktopNotifyRef = useRef(desktopNotify);
+  desktopNotifyRef.current = desktopNotify;
   const [loadingOlder, setLoadingOlder] = useState<string | null>(null);
 
   const notify = (kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
     setTimeout(() => setToast(null), 3500);
   };
+
+  const toggleDesktopNotify = async () => {
+    if (typeof Notification === 'undefined') {
+      notify('err', '当前浏览器不支持桌面通知。');
+      return;
+    }
+    if (desktopNotify) {
+      setDesktopNotify(false);
+      try { window.localStorage.setItem('aiwork:desktop-notify', '0'); } catch {}
+      notify('ok', '已关闭桌面通知提醒');
+      return;
+    }
+    let perm = Notification.permission;
+    if (perm === 'default') {
+      perm = await Notification.requestPermission();
+    }
+    if (perm === 'granted') {
+      setDesktopNotify(true);
+      try { window.localStorage.setItem('aiwork:desktop-notify', '1'); } catch {}
+      notify('ok', '已开启桌面通知（审批、熔断与待合并时自动提醒）');
+    } else {
+      notify('err', '浏览器拒绝了桌面通知权限，请在地址栏权限设置中允许通知。');
+    }
+  };
+
+  const fireDesktopAlert = useCallback((task: TaskRecord, heading: string, body: string) => {
+    if (!desktopNotifyRef.current || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    try {
+      const n = new Notification(heading, {
+        body: body.slice(0, 180),
+        tag: `aiwork-${task.id}-${task.status}`
+      });
+      n.onclick = () => {
+        window.focus();
+        setSelectedTaskId(task.id);
+        setActivePage('workbench');
+        window.history.replaceState(null, '', '#workbench');
+        n.close();
+      };
+    } catch {
+      // Ignore notification errors on restricted environments
+    }
+  }, []);
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -146,6 +224,9 @@ export default function App() {
       setSettings(s);
       setTasks(t);
       setProjects(p);
+      const nextMap = new Map<string, TaskStatus>();
+      for (const item of t) nextMap.set(item.id, item.status);
+      taskStatusRef.current = nextMap;
       setSelectedTaskId((current) => current ?? t[0]?.id ?? null);
     } catch (err) {
       notify('err', `无法连接中控后端：${err instanceof Error ? err.message : String(err)}`);
@@ -189,7 +270,9 @@ export default function App() {
     setDetailError(null);
     setSelectedRunId(null);
     setMessageText('');
-    setApprovalNote('');
+    setVerifyCommandInput('');
+    setShowVerifyOutput(false);
+    setSelectedDiffAgent(null);
     setNewArtTitle('');
     setNewArtContent('');
     if (!selectedTaskId) return;
@@ -204,6 +287,21 @@ export default function App() {
     });
     return () => controller.abort();
   }, [selectedTaskId]);
+
+  const activeTaskProject = useMemo(() => {
+    if (!detail) return null;
+    return (
+      (detail.task.projectId ? projects.find((p) => p.id === detail.task.projectId) : null) ??
+      projects.find((p) => p.repoPath.toLowerCase() === detail.task.repoPath.toLowerCase()) ??
+      null
+    );
+  }, [detail, projects]);
+
+  useEffect(() => {
+    if (!detail) return;
+    const defaultCmd = detail.task.lastVerification?.command ?? activeTaskProject?.verifyCommand ?? '';
+    setVerifyCommandInput((prev) => (prev ? prev : defaultCmd));
+  }, [detail?.task.id, activeTaskProject?.verifyCommand, detail?.task.lastVerification?.command]);
 
   const refreshBilling = useCallback(async () => {
     billingRequest.current?.abort();
@@ -233,13 +331,51 @@ export default function App() {
     }
   };
 
-  const loadDiff = useCallback(async (taskId: string) => {
+  const perAgentWorkspaces = useMemo(() => {
+    if (!detail || detail.task.isolationMode !== 'per_agent') return [];
+    const order = Array.from(new Set([...detail.task.assignedAgents, ...AGENT_IDS]));
+    return order
+      .map((aid) => detail.task.agentWorkspaces?.[aid])
+      .filter((ws): ws is NonNullable<typeof ws> => Boolean(ws));
+  }, [detail]);
+
+  const activePerAgentWorkspaces = useMemo(
+    () => perAgentWorkspaces.filter((ws) => ws.status === 'active'),
+    [perAgentWorkspaces]
+  );
+
+  const effectiveDiffAgent: AgentId | undefined = useMemo(() => {
+    if (!detail || detail.task.isolationMode !== 'per_agent') return undefined;
+    if (selectedDiffAgent && detail.task.agentWorkspaces?.[selectedDiffAgent]) return selectedDiffAgent;
+    return activePerAgentWorkspaces[0]?.agentId ?? perAgentWorkspaces[0]?.agentId ?? detail.task.assignedAgents[0];
+  }, [detail, selectedDiffAgent, activePerAgentWorkspaces, perAgentWorkspaces]);
+
+  const currentWorkspace = useMemo(() => {
+    if (!detail || detail.task.isolationMode !== 'per_agent' || !effectiveDiffAgent) return null;
+    return detail.task.agentWorkspaces?.[effectiveDiffAgent] ?? null;
+  }, [detail, effectiveDiffAgent]);
+
+  const currentVerification =
+    detail?.task.isolationMode === 'per_agent'
+      ? (currentWorkspace?.lastVerification ?? null)
+      : (detail?.task.lastVerification ?? null);
+
+  useEffect(() => {
+    if (!detail || detail.task.isolationMode !== 'per_agent') return;
+    const candidates = activePerAgentWorkspaces.map((ws) => ws.agentId);
+    const nonCompetitor = (['antigravity', 'codex', 'deepseek'] as AgentId[]).find(
+      (aid) => !candidates.includes(aid) && settings?.agents[aid]?.enabled !== false
+    );
+    if (nonCompetitor) setJudgeAgent(nonCompetitor);
+  }, [detail?.task.id, activePerAgentWorkspaces.map((w) => w.agentId).join(','), settings]);
+
+  const loadDiff = useCallback(async (taskId: string, agentId?: AgentId) => {
     diffRequest.current?.abort();
     const controller = new AbortController();
     diffRequest.current = controller;
     setTaskDiff({ taskId, report: null, loading: true });
     try {
-      const report = await api.getDiff(taskId, controller.signal);
+      const report = await api.getDiff(taskId, controller.signal, agentId);
       if (!controller.signal.aborted) setTaskDiff({ taskId, report, loading: false });
     } catch (err) {
       if (!controller.signal.aborted) setTaskDiff({ taskId, report: null, loading: false, error: err instanceof Error ? err.message : String(err) });
@@ -249,9 +385,11 @@ export default function App() {
   useEffect(() => {
     displayedDiffTask.current = activeTab === 'diff' ? selectedTaskId : null;
     setTaskDiff(null);
-    if (activeTab === 'diff' && selectedTaskId) void loadDiff(selectedTaskId);
+    if (activeTab === 'diff' && selectedTaskId && detail?.task.id === selectedTaskId) {
+      void loadDiff(selectedTaskId, effectiveDiffAgent);
+    }
     return () => diffRequest.current?.abort();
-  }, [activeTab, selectedTaskId, loadDiff]);
+  }, [activeTab, selectedTaskId, detail?.task.id, effectiveDiffAgent, loadDiff]);
 
   useEffect(() => {
     return connectEventStream(
@@ -262,6 +400,17 @@ export default function App() {
             setSelectedProjectId((prev) => (prev === event.projectId ? null : prev));
           }
         } else if (event.type === 'task:updated') {
+          const prevStatus = taskStatusRef.current.get(event.task.id);
+          taskStatusRef.current.set(event.task.id, event.task.status);
+          if (prevStatus !== event.task.status) {
+            if (event.task.status === 'waiting_approval' || event.task.status === 'halted') {
+              const title = event.task.pendingApproval?.title ?? (event.task.status === 'halted' ? '任务触发熔断' : '需要人工审批');
+              const body = event.task.pendingApproval?.reason ?? event.task.pendingApprovalReason ?? event.task.title;
+              fireDesktopAlert(event.task, `AIWork ${title}：${event.task.title}`, body);
+            } else if (event.task.status === 'ready_for_merge') {
+              fireDesktopAlert(event.task, `AIWork 任务待验收合并：${event.task.title}`, 'Agent 已标记完成，可前往 Diff 页签执行验收并合并。');
+            }
+          }
           setTasks((prev) => {
             const exists = prev.some((x) => x.id === event.task.id);
             const next = exists ? prev.map((x) => (x.id === event.task.id ? event.task : x)) : [event.task, ...prev];
@@ -270,6 +419,7 @@ export default function App() {
           setDetail((prev) => (prev && prev.task.id === event.task.id ? { ...prev, task: event.task } : prev));
           void refreshProjects();
         } else if (event.type === 'task:deleted') {
+          taskStatusRef.current.delete(event.taskId);
           setTasks((prev) => prev.filter((x) => x.id !== event.taskId));
           setSelectedTaskId((prev) => (prev === event.taskId ? null : prev));
           void refreshProjects();
@@ -303,37 +453,30 @@ export default function App() {
           void refreshBilling();
           if (event.run.status !== 'running') void refreshRuntime(true);
         } else if (event.type === 'run:log') {
-          setDetail((prev) =>
-            prev && prev.task.id === event.entry.taskId ? { ...prev, logs: [...prev.logs, event.entry] } : prev
-          );
+          for (const listener of liveLogListeners.current) {
+            listener(event.entry);
+          }
         } else if (event.type === 'settings:updated') {
           setSettings(event.settings);
         }
       },
       setWsConnected
     );
-  }, [selectedTaskId, selectedRunId, refreshRuntime, refreshBilling, refreshProjects]);
+  }, [selectedTaskId, selectedRunId, refreshRuntime, refreshBilling, refreshProjects, fireDesktopAlert]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [detail?.messages.at(-1)?.id]);
 
-  useEffect(() => {
-    if (activeTab === 'runs') {
-      logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [detail?.logs.length, activeTab, selectedRunId]);
+  const pendingApprovalTasks = useMemo(
+    () => tasks.filter((t) => t.status === 'waiting_approval' || t.status === 'halted'),
+    [tasks]
+  );
 
   const visibleTasks = useMemo(() => {
     if (!selectedProjectId) return tasks;
     return tasks.filter((t) => t.projectId === selectedProjectId);
   }, [tasks, selectedProjectId]);
-
-  const filteredLogs = useMemo(() => {
-    if (!detail) return [];
-    if (!selectedRunId) return detail.logs;
-    return detail.logs.filter((l) => l.runId === selectedRunId);
-  }, [detail, selectedRunId]);
 
   const handleModelChange = async (id: AgentId, model: string | null) => {
     try {
@@ -398,26 +541,83 @@ export default function App() {
     }
   };
 
-  const handleApproval = async (decision: 'approve' | 'reject') => {
+  const handleApproval = async (decision: 'approve' | 'reject', note: string, resumeAgent: AgentId) => {
     if (!detail) return;
+    setApprovalBusy(true);
     try {
-      await api.resolveApproval(detail.task.id, decision, approvalNote.trim(), detail.task.leadAgent);
-      setApprovalNote('');
-      notify('ok', decision === 'approve' ? '已批准放行并继续执行' : '已拒绝并暂停任务');
+      await api.resolveApproval(detail.task.id, decision, note, resumeAgent);
+      notify('ok', decision === 'approve' ? `已批准放行给 ${AGENT_BADGE[resumeAgent].label}` : '已拒绝并暂停任务');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : String(err));
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
+
+  const handleVerify = async () => {
+    if (!detail) return;
+    const taskId = detail.task.id;
+    const cmd = verifyCommandInput.trim();
+    if (!cmd) {
+      notify('err', '请先输入验收命令，或在「管理项目」中配置默认验收命令。');
+      return;
+    }
+    setVerifyingTaskId(taskId);
+    try {
+      const res = await api.verifyTask(taskId, cmd, effectiveDiffAgent);
+      setDetail((prev) => (prev && prev.task.id === taskId ? { ...prev, task: res.task } : prev));
+      const scope = effectiveDiffAgent ? `${AGENT_BADGE[effectiveDiffAgent].label} 分支` : '';
+      if (res.ok) {
+        notify('ok', `${scope}验收通过 (${(res.verification.durationMs / 1000).toFixed(1)}s)，报告已写入共享黑板`);
+      } else {
+        setShowVerifyOutput(true);
+        notify('err', `${scope}验收未通过 (exit=${res.verification.exitCode ?? 'null'})，请展开输出排查`);
+      }
+    } catch (err) {
+      notify('err', `验收执行失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setVerifyingTaskId((current) => (current === taskId ? null : current));
+    }
+  };
+
+  const handleCompareBranches = async () => {
+    if (!detail) return;
+    const taskId = detail.task.id;
+    setComparingTaskId(taskId);
+    try {
+      const res = await api.compareTaskBranches(taskId, judgeAgent);
+      notify(
+        'ok',
+        `已新开干净评审会话，派发 ${AGENT_BADGE[res.judgeAgent].label} 对比 ${res.candidates.map((a) => AGENT_BADGE[a].label).join(' vs ')}`
+      );
+      setActiveTab('runs');
+    } catch (err) {
+      notify('err', `发起对比评审失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setComparingTaskId((current) => (current === taskId ? null : current));
     }
   };
 
   const handleMerge = async () => {
     if (!detail) return;
-    if (!window.confirm(`确认将分支 ${detail.task.branchName} 合并回 ${detail.task.baseBranch} 并清理工作树吗？`)) {
+    const isPerAgent = detail.task.isolationMode === 'per_agent';
+    const targetBranch = isPerAgent ? currentWorkspace?.branchName : detail.task.branchName;
+    const targetBase = (isPerAgent ? currentWorkspace?.baseBranch : detail.task.baseBranch) ?? detail.task.baseBranch;
+    const lastV = currentVerification;
+    const gateNote = lastV
+      ? lastV.status === 'passed'
+        ? `\n\n✅ 最近一次验收已通过（${(lastV.durationMs / 1000).toFixed(1)}s）。`
+        : `\n\n⚠️ 警告：最近一次验收未通过（状态: ${lastV.status}, exit=${lastV.exitCode ?? 'null'}），仍确认继续合并吗？`
+      : activeTaskProject?.verifyCommand
+        ? `\n\n提示：本项目配置了验收命令但尚未执行「一键验收」。`
+        : '';
+    if (!window.confirm(`确认将分支 ${targetBranch} 合并回 ${targetBase} 并清理该工作树吗？${gateNote}`)) {
       return;
     }
     try {
-      const res = await api.mergeTask(detail.task.id);
+      const res = await api.mergeTask(detail.task.id, undefined, effectiveDiffAgent);
       notify('ok', res.message);
-      if (displayedDiffTask.current === detail.task.id) await loadDiff(detail.task.id);
+      if (displayedDiffTask.current === detail.task.id) await loadDiff(detail.task.id, effectiveDiffAgent);
     } catch (err) {
       notify('err', `合并失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -536,6 +736,31 @@ export default function App() {
 
         {/* Actions */}
         <div className="flex items-center gap-2">
+          {pendingApprovalTasks.length > 0 && (
+            <button
+              onClick={() => {
+                setSelectedTaskId(pendingApprovalTasks[0].id);
+                switchPage('workbench');
+              }}
+              title="点击跳转到待审批任务"
+              className="flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 px-2.5 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+            >
+              <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
+              待审批 ({pendingApprovalTasks.length})
+            </button>
+          )}
+          <button
+            onClick={() => void toggleDesktopNotify()}
+            title={desktopNotify ? '桌面通知已开启（点击关闭）' : '开启桌面通知（审批/熔断/待合并自动提醒）'}
+            aria-label={desktopNotify ? '关闭桌面通知' : '开启桌面通知'}
+            className={`rounded-lg border p-2 transition ${
+              desktopNotify
+                ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25'
+                : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'
+            }`}
+          >
+            {desktopNotify ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
+          </button>
           <button
             onClick={() => { void refreshTopState(); void refreshRuntime(true); }}
             title="刷新 Agent 状态和额度"
@@ -716,7 +941,11 @@ export default function App() {
                       ))}
                     </div>
                     <div className="mt-2 flex items-center justify-between text-[10px] text-zinc-500">
-                      <span className="truncate font-mono">{t.branchName ?? '直接目录'}</span>
+                      <span className="truncate font-mono">
+                        {t.isolationMode === 'per_agent'
+                          ? `独立分支 (${Object.values(t.agentWorkspaces ?? {}).filter((w) => w?.status === 'active').length} 活跃)`
+                          : (t.branchName ?? '直接目录')}
+                      </span>
                       <span>
                         接力 {t.hopCount}/{t.maxHops}
                       </span>
@@ -782,9 +1011,11 @@ export default function App() {
                       )}
                       <span className="flex items-center gap-1 font-mono">
                         <GitBranch className="h-3.5 w-3.5 text-zinc-500" />
-                        {detail.task.branchName
-                          ? `${detail.task.branchName} ← ${detail.task.baseBranch}`
-                          : detail.task.repoPath}
+                        {detail.task.isolationMode === 'per_agent'
+                          ? `独立工作树 (${activePerAgentWorkspaces.length}/${perAgentWorkspaces.length} 活跃 ← ${detail.task.baseBranch ?? 'main'})`
+                          : detail.task.branchName
+                            ? `${detail.task.branchName} ← ${detail.task.baseBranch}`
+                            : detail.task.repoPath}
                       </span>
                       <span>
                         互聊熔断：{detail.task.hopCount} / {detail.task.maxHops} 轮
@@ -884,39 +1115,9 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Human Approval / Circuit-Breaker Banner */}
+                {/* Structured Human Approval / Circuit-Breaker Card */}
                 {(detail.task.status === 'waiting_approval' || detail.task.status === 'halted') && (
-                  <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5">
-                    <div className="flex items-start gap-2.5">
-                      <AlertTriangle className="h-4.5 w-4.5 shrink-0 text-amber-400 mt-0.5" />
-                      <div className="flex-1">
-                        <div className="text-xs font-semibold text-amber-200">需要你介入审批</div>
-                        <p className="mt-1 text-xs text-amber-100/90">
-                          {detail.task.pendingApprovalReason ?? '任务已暂停，请确认是否继续执行。'}
-                        </p>
-                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                          <input
-                            value={approvalNote}
-                            onChange={(e) => setApprovalNote(e.target.value)}
-                            placeholder="可选：补充指示给 Agent..."
-                            className="flex-1 min-w-[200px] rounded-lg border border-amber-500/30 bg-zinc-950/80 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none"
-                          />
-                          <button
-                            onClick={() => void handleApproval('approve')}
-                            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
-                          >
-                            批准继续 (+4轮)
-                          </button>
-                          <button
-                            onClick={() => void handleApproval('reject')}
-                            className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/25"
-                          >
-                            拒绝暂停
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  <ApprovalCard task={detail.task} busy={approvalBusy} onResolve={handleApproval} />
                 )}
 
                 {/* Tabs */}
@@ -1097,36 +1298,11 @@ export default function App() {
                       )}
                     </div>
 
-                    <div className="flex-1 overflow-y-auto bg-zinc-950 p-4 font-mono text-xs space-y-1.5">
-                      {filteredLogs.length === 0 ? (
-                        <div className="text-zinc-600">等待实时输出流...</div>
-                      ) : (
-                        filteredLogs.map((l) => (
-                          <div key={l.id} className="flex gap-2 leading-relaxed">
-                            <span className="shrink-0 text-[10px] text-zinc-600">
-                              {new Date(l.timestamp).toLocaleTimeString()}
-                            </span>
-                            <span
-                              className={`shrink-0 uppercase text-[10px] font-semibold ${
-                                l.stream === 'stderr'
-                                  ? 'text-red-400'
-                                  : l.stream === 'assistant'
-                                    ? 'text-emerald-400'
-                                    : l.stream === 'tool'
-                                      ? 'text-amber-400'
-                                      : l.stream === 'system'
-                                        ? 'text-indigo-400'
-                                        : 'text-zinc-500'
-                              }`}
-                            >
-                              [{l.stream}]
-                            </span>
-                            <pre className="whitespace-pre-wrap break-all text-zinc-200">{l.text}</pre>
-                          </div>
-                        ))
-                      )}
-                      <div ref={logsEndRef} />
-                    </div>
+                    <RunLogsPane
+                      runId={selectedRunId}
+                      runStatus={detail.runs.find((r) => r.id === selectedRunId)?.status}
+                      registerLogListener={registerLogListener}
+                    />
                   </div>
                 )}
 
@@ -1229,10 +1405,83 @@ export default function App() {
                 {/* 4. Git Diff & Merge Tab */}
                 {activeTab === 'diff' && (
                   <div className="flex h-full flex-col">
+                    {/* Per-Agent Branch Switcher & AI Judge Compare Bar */}
+                    {detail.task.isolationMode === 'per_agent' && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/70 px-5 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="mr-1 text-[11px] font-semibold text-zinc-400">独立分支:</span>
+                          {perAgentWorkspaces.length === 0 ? (
+                            <span className="text-xs text-zinc-500">尚无 Agent 创建独立工作树，派发后自动生成</span>
+                          ) : (
+                            perAgentWorkspaces.map((ws) => {
+                              const selected = effectiveDiffAgent === ws.agentId;
+                              const badge = AGENT_BADGE[ws.agentId];
+                              const statusTag =
+                                ws.status === 'merged' ? '已合并' : ws.status === 'discarded' ? '已丢弃' : '活跃';
+                              return (
+                                <button
+                                  key={ws.agentId}
+                                  type="button"
+                                  onClick={() => setSelectedDiffAgent(ws.agentId)}
+                                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                                    selected
+                                      ? 'border-indigo-500/70 bg-indigo-500/20 text-zinc-100'
+                                      : 'border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  <span className={`rounded border px-1 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                                    {badge.label}
+                                  </span>
+                                  <span className="font-mono text-[10px] text-zinc-400">
+                                    {statusTag}
+                                  </span>
+                                  {ws.lastVerification && (
+                                    <span
+                                      title={ws.lastVerification.status === 'passed' ? '验收通过' : '验收未通过'}
+                                      className={`h-2 w-2 rounded-full ${
+                                        ws.lastVerification.status === 'passed' ? 'bg-emerald-400' : 'bg-red-400'
+                                      }`}
+                                    />
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {activePerAgentWorkspaces.length >= 2 && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              aria-label="选择 AI 对比裁判"
+                              value={judgeAgent}
+                              onChange={(e) => setJudgeAgent(e.target.value as AgentId)}
+                              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                            >
+                              {AGENT_IDS.map((aid) => (
+                                <option key={aid} value={aid}>
+                                  裁判：{AGENT_BADGE[aid].label}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={comparingTaskId === detail.task.id}
+                              onClick={() => void handleCompareBranches()}
+                              title="新开干净只读会话，汇总各活跃分支的 Diff、预检与验收结果，让裁判 Agent 输出对比评审报告"
+                              className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                            >
+                              <Scale className="h-3.5 w-3.5" />
+                              {comparingTaskId === detail.task.id ? '派发裁判中…' : 'AI 对比评审'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900/40 px-5 py-3">
                       <div className="flex items-center gap-3 text-xs">
                         <button
-                          onClick={() => void loadDiff(detail.task.id)}
+                          onClick={() => void loadDiff(detail.task.id, effectiveDiffAgent)}
                           className="flex items-center gap-1 rounded-lg border border-zinc-700 px-2.5 py-1.5 text-zinc-200 hover:bg-zinc-800"
                         >
                           <RefreshCw className={`h-3.5 w-3.5 ${diffLoading ? 'animate-spin' : ''}`} />
@@ -1256,28 +1505,163 @@ export default function App() {
                         )}
                       </div>
 
-                      {detail.task.branchName && (
-                        <div className="flex items-center gap-2">
+                      {((detail.task.isolationMode === 'shared' && detail.task.branchName) ||
+                        (detail.task.isolationMode === 'per_agent' && currentWorkspace?.status === 'active' && currentWorkspace.branchName)) && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {detail.task.isolationMode === 'per_agent' &&
+                            activePerAgentWorkspaces.length >= 2 &&
+                            effectiveDiffAgent && (
+                              <button
+                                onClick={() => {
+                                  if (
+                                    window.confirm(
+                                      `确认保留 ${AGENT_BADGE[effectiveDiffAgent].label} 的分支，并丢弃其余 ${activePerAgentWorkspaces.length - 1} 个活跃分支吗？`
+                                    )
+                                  ) {
+                                    void api
+                                      .discardWorktree(detail.task.id, { discardOthersExcept: effectiveDiffAgent })
+                                      .then((r) => {
+                                        notify('ok', `已丢弃其余分支：${(r.discarded ?? []).join('、')}`);
+                                        if (displayedDiffTask.current === detail.task.id) {
+                                          void loadDiff(detail.task.id, effectiveDiffAgent);
+                                        }
+                                      })
+                                      .catch((err) => notify('err', err instanceof Error ? err.message : String(err)));
+                                  }
+                                }}
+                                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/20"
+                              >
+                                丢弃其余分支
+                              </button>
+                            )}
                           <button
                             onClick={() => {
-                              if (window.confirm('确认丢弃当前 Worktree 的所有未合并改动吗？')) {
+                              const label = effectiveDiffAgent
+                                ? `${AGENT_BADGE[effectiveDiffAgent].label} 的工作树`
+                                : '当前 Worktree';
+                              if (window.confirm(`确认丢弃 ${label} 的所有未合并改动吗？`)) {
                                 void api
-                                  .discardWorktree(detail.task.id)
-                                  .then(() => notify('ok', '已丢弃工作树'))
+                                  .discardWorktree(detail.task.id, effectiveDiffAgent ? { agentId: effectiveDiffAgent } : undefined)
+                                  .then(() => {
+                                    notify('ok', `已丢弃 ${label}`);
+                                    if (displayedDiffTask.current === detail.task.id) {
+                                      void loadDiff(detail.task.id, effectiveDiffAgent);
+                                    }
+                                  })
                                   .catch((err) => notify('err', err instanceof Error ? err.message : String(err)));
                               }
                             }}
                             className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs text-red-300 hover:bg-red-500/20"
                           >
-                            丢弃工作树
+                            {effectiveDiffAgent ? `丢弃 ${AGENT_BADGE[effectiveDiffAgent].label} 分支` : '丢弃工作树'}
                           </button>
                           <button
                             onClick={() => void handleMerge()}
                             className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
                           >
                             <GitMerge className="h-3.5 w-3.5" />
-                            提交并合并回 {detail.task.baseBranch}
+                            {effectiveDiffAgent
+                              ? `合并 ${AGENT_BADGE[effectiveDiffAgent].label} 回 ${currentWorkspace?.baseBranch ?? detail.task.baseBranch}`
+                              : `提交并合并回 ${detail.task.baseBranch}`}
                           </button>
+                        </div>
+                      )}
+                      {detail.task.isolationMode === 'per_agent' &&
+                        currentWorkspace?.status === 'merged' &&
+                        activePerAgentWorkspaces.length > 0 && (
+                          <button
+                            onClick={() => {
+                              if (window.confirm(`已合并 ${AGENT_BADGE[currentWorkspace.agentId].label}，确认一键丢弃剩余 ${activePerAgentWorkspaces.length} 个未合并分支吗？`)) {
+                                void api
+                                  .discardWorktree(detail.task.id)
+                                  .then((r) => notify('ok', `已清理剩余分支：${(r.discarded ?? []).join('、')}`))
+                                  .catch((err) => notify('err', err instanceof Error ? err.message : String(err)));
+                              }
+                            }}
+                            className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                          >
+                            丢弃其余未合并分支 ({activePerAgentWorkspaces.length})
+                          </button>
+                        )}
+                    </div>
+
+                    {/* Verify Gate Bar */}
+                    <div className="border-b border-zinc-800 bg-zinc-950/60 px-5 py-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
+                          <ShieldCheck className="h-4 w-4 text-indigo-400" />
+                          {effectiveDiffAgent ? `一键验收门禁 (${AGENT_BADGE[effectiveDiffAgent].label})` : '一键验收门禁'}
+                        </span>
+                        <input
+                          value={verifyCommandInput}
+                          onChange={(e) => setVerifyCommandInput(e.target.value)}
+                          placeholder="输入验收命令（例如 npm.cmd run build; if ($LASTEXITCODE -eq 0) { npm.cmd run test }）"
+                          className="min-w-[260px] flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            verifyingTaskId === detail.task.id ||
+                            (detail.task.isolationMode === 'per_agent' && currentWorkspace?.status !== 'active')
+                          }
+                          onClick={() => void handleVerify()}
+                          className="flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-600/90 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${verifyingTaskId === detail.task.id ? 'animate-spin' : ''}`} />
+                          {verifyingTaskId === detail.task.id ? '验收中…' : '执行验收'}
+                        </button>
+                      </div>
+
+                      {currentVerification && (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium ${
+                                  currentVerification.status === 'passed'
+                                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                                    : 'border-red-500/40 bg-red-500/10 text-red-300'
+                                }`}
+                              >
+                                {currentVerification.status === 'passed' ? (
+                                  <CheckCircle2 className="h-3 w-3" />
+                                ) : (
+                                  <XCircle className="h-3 w-3" />
+                                )}
+                                {currentVerification.status === 'passed'
+                                  ? '验收通过'
+                                  : currentVerification.status === 'timeout'
+                                    ? '验收超时'
+                                    : `验收失败 (exit=${currentVerification.exitCode ?? 'null'})`}
+                              </span>
+                              <span className="font-mono text-zinc-400">
+                                耗时 {(currentVerification.durationMs / 1000).toFixed(1)}s ·{' '}
+                                {new Date(currentVerification.ranAt).toLocaleTimeString()}
+                              </span>
+                              {currentVerification.artifactId && (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveTab('artifacts')}
+                                  className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300 hover:underline"
+                                >
+                                  📎 查看报告 {currentVerification.artifactId}
+                                </button>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setShowVerifyOutput((v) => !v)}
+                              className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200"
+                            >
+                              {showVerifyOutput ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                              {showVerifyOutput ? '收起输出' : '展开验收输出'}
+                            </button>
+                          </div>
+                          {showVerifyOutput && (
+                            <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] text-zinc-300">
+                              {currentVerification.output || '(命令无输出)'}
+                            </pre>
+                          )}
                         </div>
                       )}
                     </div>

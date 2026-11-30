@@ -225,18 +225,41 @@ export function createWorkbenchMcpServer(db: WorkbenchDB, bus: WorkbenchEventBus
 
   mcp.tool(
     'request_human_approval',
-    '当遇到需求歧义、破坏性操作、或需要人类拍板时，暂停任务并向中控台发出审批请求。',
+    '当遇到需求歧义、破坏性/高危权限操作、预算确认或需要人类拍板时，暂停任务并向中控台发出结构化审批卡片。',
     {
       task_id: z.string(),
       agent_id: agentIdEnum,
-      reason: z.string().describe('需要人类审批的原因及建议选项')
+      reason: z.string().describe('需要人类审批的原因及上下文说明'),
+      category: z.enum(['permission', 'decision', 'budget', 'other']).optional().describe('审批类别：permission(权限/高危操作) | decision(方案拍板) | budget(预算确认) | other'),
+      title: z.string().optional().describe('简短审批标题，例如「申请安装新依赖」或「确认接口鉴权方案」'),
+      command: z.string().optional().describe('若涉及待执行的敏感命令，填入命令内容'),
+      target_paths: z.array(z.string()).max(12).optional().describe('涉及修改或删除的关键文件/目录路径'),
+      options: z.array(z.string()).max(4).optional().describe('供人类一键选择的建议选项，最多 4 个')
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-    async ({ task_id, agent_id, reason }) => {
+    async ({ task_id, agent_id, reason, category, title, command, target_paths, options }) => {
       if (!mayAct(task_id, agent_id) || db.getTask(task_id)?.status === 'done') return denied();
+      const resolvedCategory = category ?? 'decision';
+      const defaultTitles: Record<typeof resolvedCategory, string> = {
+        permission: '权限 / 高危操作申请',
+        decision: '方案拍板 / 需求确认',
+        budget: '预算与消耗确认',
+        other: '人工审批请求'
+      };
+      const pendingApproval = {
+        category: resolvedCategory,
+        title: title?.trim() || defaultTitles[resolvedCategory],
+        reason,
+        requestedBy: agent_id,
+        command: command?.trim() || null,
+        targetPaths: target_paths?.filter((p) => p.trim()) ?? [],
+        options: options?.filter((o) => o.trim()) ?? [],
+        createdAt: new Date().toISOString()
+      };
       const updated = db.updateTask(task_id, {
         status: 'waiting_approval',
-        pendingApprovalReason: `[${agent_id}] ${reason}`
+        pendingApprovalReason: `[${agent_id}] ${reason}`,
+        pendingApproval
       });
       if (!updated) {
         return { content: [{ type: 'text', text: JSON.stringify({ error: `Task not found: ${task_id}` }) }] };
@@ -247,10 +270,10 @@ export function createWorkbenchMcpServer(db: WorkbenchDB, bus: WorkbenchEventBus
         fromAgent: agent_id,
         toAgent: 'human',
         kind: 'approval_request',
-        content: reason
+        content: `[${pendingApproval.title}] ${reason}`
       });
       bus.publish({ type: 'message:created', message: msg });
-      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, status: 'waiting_approval' }) }] };
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, status: 'waiting_approval', category: resolvedCategory }) }] };
     }
   );
 

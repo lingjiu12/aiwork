@@ -14,6 +14,7 @@ import { MODEL_ID } from './adapters/agentModels.js';
 import { AgentRuntimeMonitor } from './adapters/agentRuntime.js';
 import { WorkbenchOrchestrator } from './orchestrator/orchestrator.js';
 import { registerMcpRoutes, type BusIdentity } from './mcp/mcpServer.js';
+import { runVerificationCommand } from './verify/verifyRunner.js';
 import type { AgentId, ParticipantId, TaskStatus } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -229,14 +230,17 @@ export async function createServer(options: CreateAppOptions = {}) {
     })
     .optional();
 
+  const agentIdSchema = z.enum(['codex', 'antigravity', 'deepseek']);
+
   const createTaskSchema = z.object({
     projectId: z.string().nullable().optional(),
     title: z.string().min(1),
     description: z.string().min(1),
     repoPath: z.string().min(1).optional(),
     workflowMode: z.enum(['direct', 'plan_code_review', 'parallel_split']).default('direct'),
-    assignedAgents: z.array(z.enum(['codex', 'antigravity', 'deepseek'])).min(1),
-    leadAgent: z.enum(['codex', 'antigravity', 'deepseek']),
+    isolationMode: z.enum(['shared', 'per_agent']).default('shared'),
+    assignedAgents: z.array(agentIdSchema).min(1),
+    leadAgent: agentIdSchema,
     modelOverrides: modelOverridesSchema,
     maxHops: z.number().int().min(1).max(30).optional(),
     autoStart: z.boolean().default(true)
@@ -257,6 +261,7 @@ export async function createServer(options: CreateAppOptions = {}) {
       description: data.description,
       repoPath: data.repoPath ?? linkedProject?.repoPath ?? settings.defaultRepoPath,
       workflowMode: data.workflowMode,
+      isolationMode: data.isolationMode,
       assignedAgents: assigned,
       leadAgent: data.leadAgent,
       modelOverrides: data.modelOverrides,
@@ -267,9 +272,9 @@ export async function createServer(options: CreateAppOptions = {}) {
     const intro = db.createMessage({
       taskId: task.id,
       fromAgent: 'human',
-      toAgent: data.leadAgent,
+      toAgent: data.isolationMode === 'per_agent' && assigned.length > 1 ? 'all' : data.leadAgent,
       kind: 'handoff',
-      content: `[新建任务 · ${data.workflowMode}] ${data.title}\n${data.description}`
+      content: `[新建任务 · ${data.workflowMode}${data.isolationMode === 'per_agent' ? ' · 独立分支' : ''}] ${data.title}\n${data.description}`
     });
     bus.publish({ type: 'message:created', message: intro });
 
@@ -322,7 +327,7 @@ export async function createServer(options: CreateAppOptions = {}) {
       olderMessages: messages.length > 200,
       artifacts: db.listArtifacts(id),
       runs: db.listRuns(id),
-      logs: db.listRunLogs(id),
+      logs: [],
       leases: db.listLeases(id)
     };
   });
@@ -341,7 +346,15 @@ export async function createServer(options: CreateAppOptions = {}) {
     if (!db.getTask(id)) return reply.code(404).send({ error: 'Task not found' });
     try {
       return await orchestrator.withIdleTask(id, async (task) => {
-        await git.discardWorktree(task.repoPath, task.worktreePath, task.branchName);
+        if (task.isolationMode === 'per_agent') {
+          for (const ws of Object.values(task.agentWorkspaces)) {
+            if (ws && ws.status === 'active' && ws.branchName) {
+              await git.discardWorktree(task.repoPath, ws.worktreePath, ws.branchName);
+            }
+          }
+        } else {
+          await git.discardWorktree(task.repoPath, task.worktreePath, task.branchName);
+        }
         db.deleteTask(id);
         bus.publish({ type: 'task:deleted', taskId: id });
         return { ok: true };
@@ -410,6 +423,21 @@ export async function createServer(options: CreateAppOptions = {}) {
     } catch (err) {
       return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  app.get('/api/runs/:id/logs', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!db.getRun(id)) return reply.code(404).send({ error: 'Run not found' });
+    const parsed = z
+      .object({
+        before: z.string().min(1).optional(),
+        limit: z.coerce.number().int().min(1).max(500).optional(),
+        stream: z.enum(['stdout', 'stderr', 'tool', 'assistant', 'system']).optional(),
+        search: z.string().max(200).optional()
+      })
+      .safeParse(req.query ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: '日志查询参数无效。' });
+    return db.queryRunLogs(id, parsed.data);
   });
 
   app.post('/api/runs/:id/cancel', async (req) => {
@@ -494,13 +522,187 @@ export async function createServer(options: CreateAppOptions = {}) {
     return { task: updated };
   });
 
-  // Git Worktree Diff, Merge & Discard
+  // Git Worktree Diff, Verify Gate, Compare Judge, Merge & Discard
+  const resolveWorkspaceTarget = (task: NonNullable<ReturnType<typeof db.getTask>>, requestedAgent?: AgentId) => {
+    if (task.isolationMode === 'per_agent') {
+      const targetAgent =
+        requestedAgent ??
+        (['codex', 'antigravity', 'deepseek'] as AgentId[]).find((aid) => task.agentWorkspaces[aid]?.status === 'active') ??
+        (['codex', 'antigravity', 'deepseek'] as AgentId[]).find((aid) => Boolean(task.agentWorkspaces[aid]));
+      const ws = targetAgent ? task.agentWorkspaces[targetAgent] : undefined;
+      return {
+        agentId: targetAgent ?? null,
+        ws: ws ?? null,
+        worktreePath: ws?.worktreePath ?? null,
+        branchName: ws?.branchName ?? null,
+        baseBranch: ws?.baseBranch ?? task.baseBranch
+      };
+    }
+    return {
+      agentId: null,
+      ws: null,
+      worktreePath: task.worktreePath,
+      branchName: task.branchName,
+      baseBranch: task.baseBranch
+    };
+  };
+
   app.get('/api/tasks/:id/diff', async (req, reply) => {
     const { id } = req.params as { id: string };
     const task = db.getTask(id);
     if (!task) return reply.code(404).send({ error: 'Task not found' });
+    const parsedQuery = z.object({ agentId: agentIdSchema.optional() }).safeParse(req.query ?? {});
+    if (!parsedQuery.success) return reply.code(400).send({ error: 'agentId 参数无效。' });
+    const target = resolveWorkspaceTarget(task, parsedQuery.data.agentId);
+    if (task.isolationMode === 'per_agent' && !target.ws) {
+      return {
+        isGitRepo: await git.isGitRepo(task.repoPath),
+        branchName: null,
+        baseBranch: task.baseBranch,
+        statusLines: [],
+        diffStat: '',
+        diffText: '',
+        hasChanges: false
+      };
+    }
+    if (task.isolationMode === 'per_agent' && target.ws && target.ws.status !== 'active') {
+      return {
+        isGitRepo: true,
+        branchName: target.branchName,
+        baseBranch: target.baseBranch,
+        statusLines: [],
+        diffStat: '',
+        diffText: '',
+        hasChanges: false,
+        mergeCheck: {
+          clean: target.ws.status === 'merged',
+          message: target.ws.status === 'merged' ? '该 Agent 分支已合并并清理' : '该 Agent 分支已丢弃'
+        }
+      };
+    }
     try {
-      return await git.getDiff(task.repoPath, task.worktreePath, task.branchName, task.baseBranch);
+      return await git.getDiff(task.repoPath, target.worktreePath, target.branchName, target.baseBranch);
+    } catch (err) {
+      return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/tasks/:id/verify', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const task = db.getTask(id);
+    if (!task) return reply.code(404).send({ error: 'Task not found' });
+    const parsed = z
+      .object({
+        command: z.string().max(1000).optional(),
+        timeoutSec: z.number().int().min(5).max(600).optional(),
+        agentId: agentIdSchema.optional()
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: '验收参数无效。' });
+
+    const project =
+      (task.projectId ? db.getProject(task.projectId) : null) ??
+      db.findProjectByRepoPath(task.repoPath);
+    const command = parsed.data.command?.trim() || project?.verifyCommand?.trim() || '';
+    if (!command) {
+      return reply.code(400).send({ error: '请先输入验收命令，或在「管理项目」中配置默认验收命令。' });
+    }
+
+    try {
+      return await orchestrator.withIdleTask(id, async (current) => {
+        const target = resolveWorkspaceTarget(current, parsed.data.agentId);
+        let workingDir = current.repoPath;
+        if (current.isolationMode === 'per_agent') {
+          if (!target.ws || target.ws.status !== 'active') {
+            throw new Error('所选 Agent 当前没有活跃的独立工作树，无法执行验收。');
+          }
+          if (target.branchName && !(await git.isTaskWorktree(current.repoPath, target.ws.worktreePath, target.branchName))) {
+            throw new Error(`${target.agentId} 工作树不可用，无法执行验收命令。`);
+          }
+          workingDir = target.ws.worktreePath;
+        } else if (current.worktreePath && current.branchName) {
+          if (!(await git.isTaskWorktree(current.repoPath, current.worktreePath, current.branchName))) {
+            throw new Error('任务工作树不可用，无法执行验收命令。');
+          }
+          workingDir = current.worktreePath;
+        } else if (!fs.existsSync(current.repoPath)) {
+          throw new Error('项目目录不可用，无法执行验收命令。');
+        }
+
+        const result = await runVerificationCommand({
+          command,
+          workingDir,
+          timeoutSec: parsed.data.timeoutSec
+        });
+        const label =
+          result.status === 'passed' ? '通过' : result.status === 'timeout' ? '超时' : '失败';
+        const sec = (result.durationMs / 1000).toFixed(1);
+        const scopeTag = target.agentId ? `[${target.agentId}] ` : '';
+        const reportBody = [
+          target.agentId ? `分支归属: **${target.agentId}** (\`${target.branchName ?? '直接目录'}\`)` : '',
+          `命令: \`${result.command}\``,
+          `目录: \`${result.workingDir}\``,
+          `结果: **${label}** (exit=${result.exitCode ?? 'null'}, 耗时 ${sec}s)`,
+          `时间: ${result.ranAt}`,
+          ``,
+          `--- 输出日志 ---`,
+          result.output || '(无输出)'
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const artifact = db.createArtifact({
+          taskId: id,
+          author: 'system',
+          title: `验收门禁 · ${scopeTag}${label} · ${command.slice(0, 55)}`,
+          kind: 'test_report',
+          content: reportBody,
+          filePaths: []
+        });
+        bus.publish({ type: 'artifact:created', artifact });
+
+        const verification = { ...result, artifactId: artifact.id };
+        const patch: Parameters<typeof db.updateTask>[1] = { lastVerification: verification };
+        if (current.isolationMode === 'per_agent' && target.agentId && target.ws) {
+          patch.agentWorkspaces = {
+            ...current.agentWorkspaces,
+            [target.agentId]: { ...target.ws, lastVerification: verification }
+          };
+        }
+        const updated = db.updateTask(id, patch)!;
+        bus.publish({ type: 'task:updated', task: updated });
+
+        const msg = db.createMessage({
+          taskId: id,
+          fromAgent: 'system',
+          toAgent: 'human',
+          kind: 'system',
+          artifactId: artifact.id,
+          content: `[验收门禁 · ${scopeTag}${label}] \`${command}\` (exit=${verification.exitCode ?? 'null'}，耗时 ${sec}s)`
+        });
+        bus.publish({ type: 'message:created', message: msg });
+
+        return {
+          ok: verification.status === 'passed',
+          verification,
+          artifact,
+          task: updated
+        };
+      });
+    } catch (err) {
+      return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/tasks/:id/compare', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const task = db.getTask(id);
+    if (!task) return reply.code(404).send({ error: 'Task not found' });
+    const parsed = z.object({ judgeAgent: agentIdSchema.optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: '裁判参数无效。' });
+    try {
+      const res = await orchestrator.compareBranches(id, parsed.data.judgeAgent);
+      return { ok: true, ...res };
     } catch (err) {
       return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -510,16 +712,64 @@ export async function createServer(options: CreateAppOptions = {}) {
     const { id } = req.params as { id: string };
     const task = db.getTask(id);
     if (!task) return reply.code(404).send({ error: 'Task not found' });
-    if (!task.worktreePath || !task.branchName || !task.baseBranch) {
+    const parsed = z
+      .object({
+        commitMessage: z.string().optional(),
+        cleanup: z.boolean().default(true),
+        agentId: agentIdSchema.optional()
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: '合并参数无效。' });
+
+    if (task.isolationMode === 'shared' && (!task.worktreePath || !task.branchName || !task.baseBranch)) {
       return reply.code(400).send({ error: '当前任务未使用 Git Worktree 分支，无需合并。' });
     }
-    const parsed = z.object({ commitMessage: z.string().optional(), cleanup: z.boolean().default(true) }).safeParse(req.body ?? {});
-    if (!parsed.success) return reply.code(400).send({ error: '合并参数无效。' });
     try {
       return await orchestrator.withIdleTask(id, async (current) => {
+        if (current.status === 'waiting_approval' || current.status === 'halted') {
+          throw new Error('任务仍待审批，暂不可合并。');
+        }
+        if (current.isolationMode === 'per_agent') {
+          const target = resolveWorkspaceTarget(current, parsed.data.agentId);
+          if (!target.agentId || !target.ws || target.ws.status !== 'active' || !target.branchName || !target.baseBranch) {
+            throw new Error('所选 Agent 没有可合并的活跃分支。');
+          }
+          const res = await git.commitAndMerge(
+            current.repoPath,
+            target.ws.worktreePath,
+            target.branchName,
+            target.baseBranch,
+            parsed.data.commitMessage?.trim() || `aiwork(${current.id}/${target.agentId}): ${current.title}`,
+            parsed.data.cleanup
+          );
+          const nextWorkspaces = {
+            ...current.agentWorkspaces,
+            [target.agentId]: {
+              ...target.ws,
+              status: 'merged' as const
+            }
+          };
+          const remainingActive = Object.values(nextWorkspaces).some((ws) => ws && ws.status === 'active');
+          const updated = db.updateTask(id, {
+            agentWorkspaces: nextWorkspaces,
+            status: remainingActive ? current.status : 'done',
+            pendingApprovalReason: null
+          })!;
+          bus.publish({ type: 'task:updated', task: updated });
+          const msg = db.createMessage({
+            taskId: id,
+            fromAgent: 'system',
+            toAgent: 'human',
+            kind: 'system',
+            content: `[${target.agentId}] ${res.message}${remainingActive ? '（其余 Agent 分支保留，可继续合并或一键丢弃）' : ''}`
+          });
+          bus.publish({ type: 'message:created', message: msg });
+          return { ok: true, ...res, task: updated };
+        }
+
         const { worktreePath, branchName, baseBranch } = current;
-        if (!worktreePath || !branchName || !baseBranch || current.status === 'waiting_approval' || current.status === 'halted') {
-          throw new Error('任务工作树不可合并，或任务仍待审批。');
+        if (!worktreePath || !branchName || !baseBranch) {
+          throw new Error('任务工作树不可合并。');
         }
         const res = await git.commitAndMerge(
           current.repoPath, worktreePath, branchName, baseBranch,
@@ -543,8 +793,58 @@ export async function createServer(options: CreateAppOptions = {}) {
     const { id } = req.params as { id: string };
     const task = db.getTask(id);
     if (!task) return reply.code(404).send({ error: 'Task not found' });
+    const parsed = z
+      .object({
+        agentId: agentIdSchema.optional(),
+        discardOthersExcept: agentIdSchema.optional()
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: '丢弃参数无效。' });
     try {
       return await orchestrator.withIdleTask(id, async (current) => {
+        if (current.isolationMode === 'per_agent') {
+          const nextWorkspaces = { ...current.agentWorkspaces };
+          const targets: AgentId[] = parsed.data.discardOthersExcept
+            ? (['codex', 'antigravity', 'deepseek'] as AgentId[]).filter(
+                (aid) => aid !== parsed.data.discardOthersExcept && nextWorkspaces[aid]?.status === 'active'
+              )
+            : parsed.data.agentId
+              ? [parsed.data.agentId]
+              : (['codex', 'antigravity', 'deepseek'] as AgentId[]).filter((aid) => nextWorkspaces[aid]?.status === 'active');
+
+          if (targets.length === 0) {
+            throw new Error('没有可丢弃的活跃 Agent 分支。');
+          }
+          for (const aid of targets) {
+            const ws = nextWorkspaces[aid];
+            if (!ws || ws.status !== 'active') continue;
+            await git.discardWorktree(current.repoPath, ws.worktreePath, ws.branchName);
+            nextWorkspaces[aid] = { ...ws, status: 'discarded' };
+          }
+          const remainingActive = Object.values(nextWorkspaces).some((ws) => ws && ws.status === 'active');
+          const anyMerged = Object.values(nextWorkspaces).some((ws) => ws && ws.status === 'merged');
+          const nextStatus: TaskStatus = remainingActive
+            ? current.status
+            : anyMerged
+              ? 'done'
+              : 'blocked';
+          const updated = db.updateTask(id, {
+            agentWorkspaces: nextWorkspaces,
+            status: nextStatus,
+            pendingApprovalReason: null
+          })!;
+          bus.publish({ type: 'task:updated', task: updated });
+          const msg = db.createMessage({
+            taskId: id,
+            fromAgent: 'system',
+            toAgent: 'human',
+            kind: 'system',
+            content: `已丢弃独立分支：${targets.join('、')}`
+          });
+          bus.publish({ type: 'message:created', message: msg });
+          return { ok: true, discarded: targets, task: updated };
+        }
+
         await git.discardWorktree(current.repoPath, current.worktreePath, current.branchName);
         const updated = db.updateTask(id, { worktreePath: null, branchName: null, baseBranch: null,
           status: current.status === 'done' ? 'done' : 'blocked', pendingApprovalReason: null })!;

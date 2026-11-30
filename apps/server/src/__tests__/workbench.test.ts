@@ -750,6 +750,21 @@ test('DeepSeek stdio MCP patch, Codex session resume args, and dsh log classific
   assert.equal(dupFinal.skipLog, true);
   assert.equal(dupFinal.assistantText, '晚安');
 
+  const agyDelta = classifyAgentJsonEvent(
+    { event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: 'hi' } },
+    '{}',
+    ''
+  );
+  assert.equal(agyDelta.skipLog, true);
+
+  const agyTool = classifyAgentJsonEvent(
+    { event: 'step_update', step_update: { step_type: 'tool', state: 'DONE', tool_name: 'call_mcp_tool', duration_seconds: 1.5 } },
+    '{}',
+    ''
+  );
+  assert.equal(agyTool.stream, 'tool');
+  assert.match(agyTool.text, /call_mcp_tool/);
+
   // 4. Resumed session uses concise incremental prompt without repeating original task description
   const dummyTask = {
     id: 'task-demo',
@@ -761,14 +776,18 @@ test('DeepSeek stdio MCP patch, Codex session resume args, and dsh log classific
     branchName: null,
     baseBranch: null,
     workflowMode: 'direct' as const,
+    isolationMode: 'shared' as const,
     status: 'in_progress' as const,
     assignedAgents: ['deepseek' as const],
     leadAgent: 'deepseek' as const,
     modelOverrides: {},
+    agentWorkspaces: {},
     hopCount: 0,
     maxHops: 6,
     failureCount: 0,
     pendingApprovalReason: null,
+    pendingApproval: null,
+    lastVerification: null,
     createdAt: '',
     updatedAt: ''
   };
@@ -800,4 +819,366 @@ test('DeepSeek stdio MCP patch, Codex session resume args, and dsh log classific
   assert.doesNotMatch(resumedPrompt, /ORIGINAL_DESC_ONLY_ON_TURN1/);
   assert.doesNotMatch(resumedPrompt, /npm test/);
   assert.match(resumedPrompt, /只需回复3/);
+});
+
+test('Verify Runner executes commands, writes test_report artifacts, and blocks when worktree is missing', async (t) => {
+  const tmpDir = createTempDir('aiwork-verify-');
+  const { app, db } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite'), port: 0 });
+  t.after(async () => {
+    await app.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const proj = db.createProject({
+    name: 'VerifyProj',
+    repoPath: tmpDir,
+    verifyCommand: 'node -e "console.log(\'VERIFY_PASS_OK\')"'
+  });
+  const task = db.createTask({
+    projectId: proj.id,
+    title: 'Verify Gate Fixture',
+    description: 'fixture',
+    repoPath: tmpDir,
+    workflowMode: 'direct',
+    assignedAgents: ['codex'],
+    leadAgent: 'codex'
+  });
+
+  // 1. Default project verifyCommand succeeds and records artifact + lastVerification
+  const passRes = await app.inject({ method: 'POST', url: `/api/tasks/${task.id}/verify`, payload: {} });
+  assert.equal(passRes.statusCode, 200);
+  const passJson = passRes.json();
+  assert.equal(passJson.ok, true);
+  assert.equal(passJson.verification.status, 'passed');
+  assert.equal(passJson.verification.exitCode, 0);
+  assert.match(passJson.verification.output, /VERIFY_PASS_OK/);
+  assert.ok(passJson.artifact.id);
+  assert.equal(passJson.artifact.kind, 'test_report');
+  assert.equal(db.getTask(task.id)?.lastVerification?.artifactId, passJson.artifact.id);
+
+  // 2. Failing override command records failed status & exit code
+  const failRes = await app.inject({
+    method: 'POST',
+    url: `/api/tasks/${task.id}/verify`,
+    payload: { command: 'node -e "console.error(\'BOOM_FAIL\'); process.exit(2)"' }
+  });
+  assert.equal(failRes.statusCode, 200);
+  const failJson = failRes.json();
+  assert.equal(failJson.ok, false);
+  assert.equal(failJson.verification.status, 'failed');
+  assert.equal(failJson.verification.exitCode, 2);
+  assert.match(failJson.verification.output, /BOOM_FAIL/);
+  assert.equal(db.listArtifacts(task.id).filter((a) => a.kind === 'test_report').length, 2);
+
+  // 3. Missing worktree rejects verify with 409
+  db.updateTask(task.id, { worktreePath: path.join(tmpDir, 'missing-wt'), branchName: 'aiwork/missing', baseBranch: 'main' });
+  const blockedRes = await app.inject({ method: 'POST', url: `/api/tasks/${task.id}/verify`, payload: {} });
+  assert.equal(blockedRes.statusCode, 409);
+});
+
+test('Structured MCP approval request persists rich metadata and defaults resume to requesting agent', async (t) => {
+  const tmpDir = createTempDir('aiwork-approval-');
+  const { app, db, runners, orchestrator } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite'), port: 0, busToken: 'approval-token' });
+  const dispatched: string[] = [];
+  runners.execute = async (input) => {
+    dispatched.push(input.agentConfig.id);
+    return {
+      exitCode: 0,
+      summary: 'stubbed resume ok',
+      sessionId: null,
+      modelUsed: null,
+      usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0 },
+      durationMs: 1,
+      timedOut: false,
+      cancelled: false
+    };
+  };
+  const settings = db.getSettings();
+  settings.agents.codex.enabled = true;
+  settings.agents.deepseek.enabled = true;
+  db.saveSettings(settings);
+  t.after(async () => {
+    await app.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const task = db.createTask({
+    title: 'Structured Approval Fixture',
+    description: 'fixture',
+    repoPath: tmpDir,
+    workflowMode: 'plan_code_review',
+    assignedAgents: ['codex', 'deepseek'],
+    leadAgent: 'codex'
+  });
+
+  const reqCall = await app.inject({
+    method: 'POST',
+    url: '/mcp',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer approval-token',
+      accept: 'application/json, text/event-stream'
+    },
+    payload: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'request_human_approval',
+        arguments: {
+          task_id: task.id,
+          agent_id: 'deepseek',
+          category: 'permission',
+          title: '申请安装新依赖包',
+          reason: '需要安装 lodash 以完成数据聚合',
+          command: 'npm install lodash',
+          target_paths: ['package.json', 'package-lock.json'],
+          options: ['同意安装', '改用原生 JS 实现']
+        }
+      }
+    }
+  });
+  assert.equal(reqCall.statusCode, 200);
+
+  const waiting = db.getTask(task.id)!;
+  assert.equal(waiting.status, 'waiting_approval');
+  assert.equal(waiting.pendingApproval?.category, 'permission');
+  assert.equal(waiting.pendingApproval?.title, '申请安装新依赖包');
+  assert.equal(waiting.pendingApproval?.requestedBy, 'deepseek');
+  assert.equal(waiting.pendingApproval?.command, 'npm install lodash');
+  assert.deepEqual(waiting.pendingApproval?.targetPaths, ['package.json', 'package-lock.json']);
+  assert.deepEqual(waiting.pendingApproval?.options, ['同意安装', '改用原生 JS 实现']);
+
+  // Approve without explicit resumeAgent -> clears pendingApproval and targets deepseek (not leadAgent codex)
+  const approveRes = await app.inject({
+    method: 'POST',
+    url: `/api/tasks/${task.id}/approval`,
+    payload: { decision: 'approve', note: '采用选项：改用原生 JS 实现' }
+  });
+  assert.equal(approveRes.statusCode, 200);
+  const resumed = db.getTask(task.id)!;
+  assert.equal(resumed.status, 'in_progress');
+  assert.equal(resumed.pendingApproval, null);
+  assert.equal(resumed.pendingApprovalReason, null);
+  const decisionMsg = db.listMessages(task.id).find((m) => m.kind === 'approval_decision');
+  assert.equal(decisionMsg?.toAgent, 'deepseek');
+  for (let i = 0; i < 60 && (dispatched.length === 0 || orchestrator.getActiveRunCount() > 0); i++) {
+    await delay(25);
+  }
+  assert.deepEqual(dispatched, ['deepseek']);
+});
+
+test('Run logs lazy-load by run with cursor pagination, stream filtering, and escaped keyword search', async (t) => {
+  const tmpDir = createTempDir('aiwork-runlogs-');
+  const { app, db } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite'), port: 0 });
+  t.after(async () => {
+    await app.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const task = db.createTask({
+    title: 'Run Logs Pagination Fixture',
+    description: 'fixture',
+    repoPath: tmpDir,
+    workflowMode: 'direct',
+    assignedAgents: ['deepseek'],
+    leadAgent: 'deepseek'
+  });
+  const run = db.createRun({ taskId: task.id, agentId: 'deepseek', trigger: 'manual', prompt: 'logs' });
+
+  for (let i = 1; i <= 250; i++) {
+    const stream = i % 50 === 0 ? 'stderr' : i % 10 === 0 ? 'tool' : 'stdout';
+    const text = i === 120 ? 'mcp__aiwork-bus__send_message 100% ok' : `log-line-${i}`;
+    db.appendRunLog({ runId: run.id, taskId: task.id, agentId: 'deepseek', stream, text });
+  }
+
+  // 1. Task detail lazy-loads runs without eagerly dumping logs
+  const detail = (await app.inject(`/api/tasks/${task.id}`)).json();
+  assert.equal(detail.runs.length, 1);
+  assert.deepEqual(detail.logs, []);
+
+  // 2. Latest page returns newest 200 logs in chronological ASC order with olderLogs=true
+  const page1 = (await app.inject(`/api/runs/${run.id}/logs`)).json();
+  assert.equal(page1.totalCount, 250);
+  assert.equal(page1.matchingCount, 250);
+  assert.equal(page1.logs.length, 200);
+  assert.equal(page1.olderLogs, true);
+  assert.equal(page1.logs[0].text, 'log-line-51');
+  assert.equal(page1.logs.at(-1).text, 'log-line-250');
+
+  // 3. Cursor pagination fetches the remaining 50 older logs cleanly
+  const page2 = (await app.inject(`/api/runs/${run.id}/logs?before=${page1.logs[0].id}`)).json();
+  assert.equal(page2.logs.length, 50);
+  assert.equal(page2.olderLogs, false);
+  assert.equal(page2.logs[0].text, 'log-line-1');
+  assert.equal(page2.logs.at(-1).text, 'log-line-50');
+
+  // 4. Stream filter returns only stderr logs (5 rows: 50, 100, 150, 200, 250)
+  const stderrOnly = (await app.inject(`/api/runs/${run.id}/logs?stream=stderr`)).json();
+  assert.equal(stderrOnly.totalCount, 250);
+  assert.equal(stderrOnly.matchingCount, 5);
+  assert.equal(stderrOnly.logs.length, 5);
+  assert.equal(stderrOnly.olderLogs, false);
+
+  // 5. Keyword search escapes SQL LIKE wildcards (_ and %) literally
+  const searched = (await app.inject(`/api/runs/${run.id}/logs?stream=tool&search=${encodeURIComponent('__aiwork-bus__')}`)).json();
+  assert.equal(searched.matchingCount, 1);
+  assert.equal(searched.logs[0].text, 'mcp__aiwork-bus__send_message 100% ok');
+
+  const literalPercent = (await app.inject(`/api/runs/${run.id}/logs?search=${encodeURIComponent('100%')}`)).json();
+  assert.equal(literalPercent.matchingCount, 1);
+  assert.equal(literalPercent.logs[0].text, 'mcp__aiwork-bus__send_message 100% ok');
+});
+
+test('Per-agent worktrees isolate branches, support per-agent verify/merge/discard, and run ephemeral AI judge compare', async (t) => {
+  const tmpDir = createTempDir('aiwork-peragent-');
+  const repoDir = path.join(tmpDir, 'repo');
+  fs.mkdirSync(repoDir);
+  const gitCmd = (...args: string[]) =>
+    execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  gitCmd('init', '-b', 'main');
+  gitCmd('config', 'user.name', 'AIWork Test');
+  gitCmd('config', 'user.email', 'test@aiwork.local');
+  fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const version = 1;\n', 'utf8');
+  gitCmd('add', 'app.js');
+  gitCmd('commit', '-m', 'init');
+
+  const { app, db, runners, orchestrator } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite'), port: 0 });
+  const recordedRuns: Array<{ agentId: string; workingDir: string; previousSessionId: string | null; prompt: string }> = [];
+  runners.execute = async (input) => {
+    recordedRuns.push({
+      agentId: input.agentConfig.id,
+      workingDir: input.workingDir,
+      previousSessionId: input.previousSessionId,
+      prompt: input.prompt
+    });
+    // Simulate codex & deepseek writing different solutions in their own isolated worktrees
+    if (input.agentConfig.id === 'codex') {
+      fs.writeFileSync(path.join(input.workingDir, 'app.js'), 'export const version = 2;\nexport const winner = "codex";\n', 'utf8');
+    } else if (input.agentConfig.id === 'deepseek') {
+      fs.writeFileSync(path.join(input.workingDir, 'app.js'), 'export const version = 2;\nexport const winner = "deepseek";\n', 'utf8');
+    }
+    input.onSessionId(`sess-${input.agentConfig.id}-1`);
+    return {
+      exitCode: 0,
+      summary: `${input.agentConfig.id} done`,
+      sessionId: `sess-${input.agentConfig.id}-1`,
+      modelUsed: null,
+      usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 5, reasoningTokens: 0, totalTokens: 15 },
+      durationMs: 5,
+      timedOut: false,
+      cancelled: false
+    };
+  };
+
+  t.after(async () => {
+    await app.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. Create per_agent task -> fans out to both codex & deepseek in separate branches
+  const createRes = await app.inject({
+    method: 'POST',
+    url: '/api/tasks',
+    payload: {
+      title: 'Racing Demo',
+      description: 'Implement winner export in app.js',
+      repoPath: repoDir,
+      workflowMode: 'parallel_split',
+      isolationMode: 'per_agent',
+      assignedAgents: ['codex', 'deepseek'],
+      leadAgent: 'codex',
+      autoStart: true
+    }
+  });
+  assert.equal(createRes.statusCode, 200);
+  const taskId = createRes.json().task.id as string;
+  for (let i = 0; i < 60 && (recordedRuns.length < 2 || orchestrator.getActiveRunCount() > 0); i++) {
+    await delay(25);
+  }
+  assert.equal(recordedRuns.length, 2);
+
+  const afterFanout = db.getTask(taskId)!;
+  assert.equal(afterFanout.isolationMode, 'per_agent');
+  assert.equal(afterFanout.agentWorkspaces.codex?.branchName, `aiwork/${taskId}/codex`);
+  assert.equal(afterFanout.agentWorkspaces.deepseek?.branchName, `aiwork/${taskId}/deepseek`);
+  assert.notEqual(afterFanout.agentWorkspaces.codex?.worktreePath, afterFanout.agentWorkspaces.deepseek?.worktreePath);
+
+  // 1b. Agent -> Agent message in per_agent mode must NOT trigger mutual auto-wakeup ping-pong
+  const politeMsg = db.createMessage({
+    taskId,
+    fromAgent: 'deepseek',
+    toAgent: 'codex',
+    content: 'deepseek done, FYI'
+  });
+  const wakeupRes = orchestrator.handleBusMessage(taskId, politeMsg.id);
+  assert.deepEqual(wakeupRes.wokenAgents, []);
+  assert.match(wakeupRes.skippedReason ?? '', /独立工作树模式/);
+  assert.equal(recordedRuns.length, 2);
+
+  // 2. Per-agent Diff sees each agent's isolated changes cleanly
+  const codexDiff = (await app.inject(`/api/tasks/${taskId}/diff?agentId=codex`)).json();
+  const dshDiff = (await app.inject(`/api/tasks/${taskId}/diff?agentId=deepseek`)).json();
+  assert.match(codexDiff.diffText, /winner = "codex"/);
+  assert.match(dshDiff.diffText, /winner = "deepseek"/);
+
+  // 3. Per-agent Verify runs inside codex's worktree and stores result on agentWorkspaces.codex
+  const verifyRes = await app.inject({
+    method: 'POST',
+    url: `/api/tasks/${taskId}/verify`,
+    payload: { agentId: 'codex', command: 'node -e "console.log(process.cwd())"' }
+  });
+  assert.equal(verifyRes.statusCode, 200);
+  assert.equal(verifyRes.json().ok, true);
+  assert.equal(db.getTask(taskId)?.agentWorkspaces.codex?.lastVerification?.status, 'passed');
+
+  // 4. AI Judge Compare picks non-competitor antigravity by default, uses fresh ephemeral session in repoDir
+  const compareRes = await app.inject({
+    method: 'POST',
+    url: `/api/tasks/${taskId}/compare`,
+    payload: {}
+  });
+  assert.equal(compareRes.statusCode, 200);
+  assert.equal(compareRes.json().judgeAgent, 'antigravity');
+  assert.deepEqual(compareRes.json().candidates, ['codex', 'deepseek']);
+  for (let i = 0; i < 60 && (recordedRuns.length < 3 || orchestrator.getActiveRunCount() > 0); i++) {
+    await delay(25);
+  }
+  const judgeExec = recordedRuns[2];
+  assert.equal(judgeExec.agentId, 'antigravity');
+  assert.equal(judgeExec.previousSessionId, null);
+  assert.equal(path.resolve(judgeExec.workingDir), path.resolve(repoDir));
+  assert.match(judgeExec.prompt, /winner = "codex"/);
+  assert.match(judgeExec.prompt, /winner = "deepseek"/);
+  assert.match(judgeExec.prompt, /passed/);
+  // Ephemeral judge run does NOT persist a sessionId onto DB
+  assert.equal(db.getLatestSessionId(taskId, 'antigravity', repoDir), null);
+
+  // 5. Merge codex only -> codex merged into main, deepseek remains active
+  const mergeRes = await app.inject({
+    method: 'POST',
+    url: `/api/tasks/${taskId}/merge`,
+    payload: { agentId: 'codex' }
+  });
+  assert.equal(mergeRes.statusCode, 200);
+  const afterMerge = db.getTask(taskId)!;
+  assert.equal(afterMerge.agentWorkspaces.codex?.status, 'merged');
+  assert.equal(afterMerge.agentWorkspaces.deepseek?.status, 'active');
+  assert.notEqual(afterMerge.status, 'done');
+  assert.match(fs.readFileSync(path.join(repoDir, 'app.js'), 'utf8'), /winner = "codex"/);
+
+  // 6. Discard remaining branches -> deepseek discarded and task transitions to done
+  const discardRes = await app.inject({
+    method: 'POST',
+    url: `/api/tasks/${taskId}/discard`,
+    payload: { discardOthersExcept: 'codex' }
+  });
+  assert.equal(discardRes.statusCode, 200);
+  const finalTask = db.getTask(taskId)!;
+  assert.equal(finalTask.agentWorkspaces.deepseek?.status, 'discarded');
+  assert.equal(finalTask.status, 'done');
 });
