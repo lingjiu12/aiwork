@@ -6,7 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { buildAgentPrompt } from '../adapters/agentAdapters.js';
+import {
+  buildAgentPrompt,
+  buildCodexExecArgs,
+  buildDeepSeekRunPatch,
+  classifyAgentJsonEvent
+} from '../adapters/agentAdapters.js';
 import { splitModelArgs } from '../adapters/agentModels.js';
 import { spawnCli } from '../adapters/cliProcess.js';
 import { parseAgyModels, parseAgyUsage } from '../adapters/agentRuntime.js';
@@ -677,4 +682,122 @@ test('Windows adapter launches a batch shim whose directory and argument contain
   const [code] = await once(child, 'close');
   assert.equal(code, 0);
   assert.equal(output.trim(), 'model id with spaces');
+});
+
+test('DeepSeek stdio MCP patch, Codex session resume args, and dsh log classification work as expected', () => {
+  // 1. DeepSeek per-run patch mounts stdio MCP bridge with per-run token + optional model override
+  const patch = buildDeepSeekRunPatch({
+    mcpStdioPath: '/scripts/aiwork-mcp-stdio.mjs',
+    mcpUrl: 'http://127.0.0.1:4388/mcp',
+    busToken: 'tok-abc',
+    workingDir: '/work/task-1',
+    model: 'deepseek-reasoner'
+  }) as Array<Record<string, unknown>>;
+  assert.equal(patch.length, 2);
+  const inserted = (patch[0].insert as Array<Record<string, unknown>>)[0];
+  assert.equal(inserted.id, 'aiwork-mcp-bus');
+  assert.equal(inserted.name, '@deepseek-ai/dsh-mcp-client');
+  const mcpCfg = inserted.config as Record<string, unknown>;
+  assert.equal(mcpCfg.transport, 'stdio');
+  assert.equal(mcpCfg.serverName, 'aiwork-bus');
+  assert.deepEqual(mcpCfg.args, ['/scripts/aiwork-mcp-stdio.mjs', 'http://127.0.0.1:4388/mcp']);
+  assert.deepEqual(mcpCfg.env, { AIWORK_BUS_TOKEN: 'tok-abc', AIWORK_MCP_URL: 'http://127.0.0.1:4388/mcp' });
+  assert.equal((patch[1].config as Record<string, unknown>).model, 'deepseek-reasoner');
+
+  // 2. Codex args: fresh run vs resumed session
+  const freshArgs = buildCodexExecArgs({
+    workingDir: '/work/task-1',
+    repoGitDir: '/repo/.git',
+    mcpUrl: 'http://127.0.0.1:4388/mcp',
+    model: 'gpt-6-astra',
+    extraArgs: [],
+    previousSessionId: null
+  });
+  assert.equal(freshArgs.includes('resume'), false);
+  assert.equal(freshArgs.at(-1), '-');
+
+  const resumedArgs = buildCodexExecArgs({
+    workingDir: '/work/task-1',
+    repoGitDir: '/repo/.git',
+    mcpUrl: 'http://127.0.0.1:4388/mcp',
+    model: 'gpt-6-astra',
+    extraArgs: [],
+    previousSessionId: '01a22746-5fed-7000-0000-000000000001'
+  });
+  const resumeIdx = resumedArgs.indexOf('resume');
+  assert.ok(resumeIdx > resumedArgs.indexOf('--add-dir'), 'parent flags must precede resume');
+  assert.equal(resumedArgs.at(-2), '01a22746-5fed-7000-0000-000000000001');
+  assert.equal(resumedArgs.at(-1), '-');
+
+  // 3. DeepSeek JSON stream classification separates thinking / tool_call / tool_result from assistant text
+  const thinking = classifyAgentJsonEvent({ type: 'thinking', text: 'internal chain' }, '{}', '');
+  assert.equal(thinking.stream, 'stdout');
+  assert.equal(thinking.assistantText, undefined);
+
+  const toolCall = classifyAgentJsonEvent({ type: 'tool_call', tool: 'mcp__aiwork-bus__send_message', input: { to: 'human' } }, '{}', '');
+  assert.equal(toolCall.stream, 'tool');
+  assert.equal(toolCall.assistantText, undefined);
+
+  const toolResult = classifyAgentJsonEvent({ type: 'tool_result', status: 'completed', result: '{"ok":true}' }, '{}', '');
+  assert.equal(toolResult.stream, 'tool');
+  assert.equal(toolResult.assistantText, undefined);
+
+  const textEv = classifyAgentJsonEvent({ type: 'text', text: '晚安' }, '{}', '');
+  assert.equal(textEv.stream, 'assistant');
+  assert.equal(textEv.assistantText, '晚安');
+
+  const dupFinal = classifyAgentJsonEvent({ type: 'final', text: '晚安' }, '{}', '晚安');
+  assert.equal(dupFinal.skipLog, true);
+  assert.equal(dupFinal.assistantText, '晚安');
+
+  // 4. Resumed session uses concise incremental prompt without repeating original task description
+  const dummyTask = {
+    id: 'task-demo',
+    projectId: null,
+    title: 'Demo',
+    description: 'ORIGINAL_DESC_ONLY_ON_TURN1',
+    repoPath: '/repo',
+    worktreePath: null,
+    branchName: null,
+    baseBranch: null,
+    workflowMode: 'direct' as const,
+    status: 'in_progress' as const,
+    assignedAgents: ['deepseek' as const],
+    leadAgent: 'deepseek' as const,
+    modelOverrides: {},
+    hopCount: 0,
+    maxHops: 6,
+    failureCount: 0,
+    pendingApprovalReason: null,
+    createdAt: '',
+    updatedAt: ''
+  };
+  const turn1Prompt = buildAgentPrompt({
+    task: dummyTask,
+    agentId: 'deepseek',
+    instruction: 'init',
+    recentMessages: [],
+    artifacts: [],
+    mcpUrl: 'http://127.0.0.1:4388/mcp',
+    busCliPath: '/scripts/aiwork-bus.mjs',
+    verifyCommand: 'npm test',
+    resumedSession: false
+  });
+  assert.match(turn1Prompt, /ORIGINAL_DESC_ONLY_ON_TURN1/);
+  assert.match(turn1Prompt, /npm test/);
+
+  const resumedPrompt = buildAgentPrompt({
+    task: dummyTask,
+    agentId: 'deepseek',
+    instruction: '只需回复3',
+    recentMessages: [],
+    artifacts: [],
+    mcpUrl: 'http://127.0.0.1:4388/mcp',
+    busCliPath: '/scripts/aiwork-bus.mjs',
+    verifyCommand: 'npm test',
+    resumedSession: true
+  });
+  assert.doesNotMatch(resumedPrompt, /ORIGINAL_DESC_ONLY_ON_TURN1/);
+  assert.doesNotMatch(resumedPrompt, /npm test/);
+  assert.match(resumedPrompt, /只需回复3/);
 });

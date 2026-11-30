@@ -133,6 +133,215 @@ function ensureAntigravityMcpConfig(workingDir: string, mcpUrl: string, repoGitD
   }
 }
 
+export function buildCodexExecArgs(params: {
+  workingDir: string;
+  repoGitDir: string | null;
+  mcpUrl: string;
+  model: string | null;
+  extraArgs: string[];
+  previousSessionId: string | null;
+}): string[] {
+  const args = [
+    'exec',
+    '--cd',
+    params.workingDir,
+    '--sandbox',
+    'workspace-write'
+  ];
+  if (params.repoGitDir) {
+    args.push('--add-dir', params.repoGitDir);
+  }
+  if (params.previousSessionId) {
+    args.push('resume');
+  }
+  args.push(
+    '--json',
+    '--skip-git-repo-check',
+    '-c',
+    `mcp_servers.aiwork.url=${params.mcpUrl}`,
+    '-c',
+    'mcp_servers.aiwork.bearer_token_env_var=AIWORK_BUS_TOKEN',
+    '-c',
+    'mcp_servers.aiwork.default_tools_approval_mode=approve'
+  );
+  if (params.model) {
+    args.push('--model', params.model);
+  }
+  args.push(...params.extraArgs);
+  if (params.previousSessionId) {
+    args.push(params.previousSessionId);
+  }
+  args.push('-'); // read prompt cleanly from stdin
+  return args;
+}
+
+export function buildDeepSeekRunPatch(params: {
+  mcpStdioPath: string;
+  mcpUrl: string;
+  busToken: string;
+  workingDir: string;
+  model: string | null;
+}): unknown[] {
+  const patch: unknown[] = [
+    {
+      insert: [
+        {
+          id: 'aiwork-mcp-bus',
+          name: '@deepseek-ai/dsh-mcp-client',
+          config: {
+            transport: 'stdio',
+            serverName: 'aiwork-bus',
+            command: process.execPath,
+            args: [params.mcpStdioPath, params.mcpUrl],
+            env: {
+              AIWORK_BUS_TOKEN: params.busToken,
+              AIWORK_MCP_URL: params.mcpUrl
+            },
+            cwd: params.workingDir,
+            toolCallTimeoutMs: 30_000,
+            failOnStartupError: false
+          }
+        }
+      ]
+    }
+  ];
+  if (params.model) {
+    patch.push({ id: 'agent-default-model', config: { provider: DSH_PROVIDER, model: params.model } });
+  }
+  return patch;
+}
+
+export interface ClassifiedStreamEvent {
+  stream: 'stdout' | 'stderr' | 'tool' | 'assistant' | 'system';
+  text: string;
+  assistantText?: string;
+  resultStatus?: 'ok' | 'error';
+  scheduleExit?: boolean;
+  skipLog?: boolean;
+}
+
+export function classifyAgentJsonEvent(
+  obj: Record<string, unknown>,
+  rawLine: string,
+  previousAssistantText: string
+): ClassifiedStreamEvent {
+  const eventType = String(obj.type ?? obj.event ?? '');
+
+  if (eventType === 'result' && obj.result && typeof obj.result === 'object') {
+    const r = obj.result as Record<string, unknown>;
+    const failed = (typeof r.error === 'string' && r.error) || (typeof r.status === 'string' && r.status !== 'SUCCESS');
+    if (failed) {
+      const errText = typeof r.error === 'string' && r.error ? r.error : `Antigravity 结束状态：${r.status}`;
+      return { stream: 'stderr', text: `[agy result error] ${errText}`, assistantText: errText, resultStatus: 'error', scheduleExit: true };
+    }
+    const resp = typeof r.response === 'string' && r.response ? r.response : '';
+    return {
+      stream: 'assistant',
+      text: resp,
+      assistantText: resp || undefined,
+      resultStatus: 'ok',
+      scheduleExit: true,
+      skipLog: !resp
+    };
+  }
+
+  if (eventType === 'final') {
+    if (obj.reason && typeof obj.reason === 'object') {
+      const reason = obj.reason as Record<string, unknown>;
+      if (reason.kind === 'error' && reason.error && typeof reason.error === 'object') {
+        const errMsg = String((reason.error as Record<string, unknown>).message ?? rawLine);
+        return { stream: 'stderr', text: `[dsh error] ${errMsg}`, assistantText: errMsg, resultStatus: 'error' };
+      }
+    }
+    if (typeof obj.text === 'string' && obj.text) {
+      return {
+        stream: 'assistant',
+        text: obj.text,
+        assistantText: obj.text,
+        skipLog: obj.text === previousAssistantText
+      };
+    }
+  }
+
+  if (eventType === 'session') {
+    const sid = String(obj.sessionId ?? obj.session_id ?? '');
+    return { stream: 'system', text: sid ? `[session] ${sid}` : rawLine.slice(0, 300) };
+  }
+
+  if (eventType === 'status' && typeof obj.phase === 'string') {
+    const phase = obj.phase;
+    if (phase === 'turn_start') return { stream: 'stdout', text: `[turn ${String(obj.turn ?? 1)} start]` };
+    if (phase === 'step_start') return { stream: 'stdout', text: `[step ${String(obj.step ?? '')}]` };
+    if (phase === 'step_end') {
+      const usage = obj.usage && typeof obj.usage === 'object' ? (obj.usage as Record<string, unknown>) : null;
+      const total = usage && typeof usage.totalTokens === 'number' ? ` | ${usage.totalTokens} tok` : '';
+      return { stream: 'stdout', text: `[step ${String(obj.step ?? '')} done${total}]` };
+    }
+    if (phase === 'turn_end') return { stream: 'stdout', text: `[turn ${String(obj.turn ?? 1)} end]` };
+  }
+
+  if (eventType === 'thinking' && typeof obj.text === 'string') {
+    const trimmed = obj.text.trim();
+    return { stream: 'stdout', text: trimmed ? `[thinking] ${trimmed.slice(0, 1200)}` : '', skipLog: !trimmed };
+  }
+
+  if (eventType === 'tool_call') {
+    const toolName = String(obj.tool ?? obj.name ?? 'tool');
+    const inputText = obj.input !== undefined ? JSON.stringify(obj.input).slice(0, 500) : '';
+    return { stream: 'tool', text: inputText ? `[tool_call] ${toolName} ${inputText}` : `[tool_call] ${toolName}` };
+  }
+
+  if (eventType === 'tool_result') {
+    const status = String(obj.status ?? 'completed');
+    const resultBody = typeof obj.result === 'string' ? obj.result : JSON.stringify(obj.result ?? '');
+    return { stream: 'tool', text: `[tool_result:${status}] ${resultBody.slice(0, 600)}` };
+  }
+
+  if (eventType === 'text' && typeof obj.text === 'string') {
+    return { stream: 'assistant', text: obj.text, assistantText: obj.text };
+  }
+
+  if (eventType === 'error' && typeof obj.message === 'string') {
+    return { stream: 'stderr', text: obj.message, assistantText: obj.message };
+  }
+
+  if (eventType === 'turn.completed') {
+    return { stream: 'stdout', text: rawLine.slice(0, 600), resultStatus: 'ok', scheduleExit: true };
+  }
+
+  if (eventType === 'turn.failed' && obj.error && typeof obj.error === 'object') {
+    const errMsg = String((obj.error as Record<string, unknown>).message ?? rawLine);
+    return { stream: 'stderr', text: `[turn.failed] ${errMsg}`, assistantText: errMsg, resultStatus: 'error' };
+  }
+
+  if (eventType === 'item.completed' && obj.item && typeof obj.item === 'object') {
+    const item = obj.item as Record<string, unknown>;
+    if (item.type === 'agent_message' && typeof item.text === 'string') {
+      return { stream: 'assistant', text: item.text, assistantText: item.text };
+    }
+    if (item.type === 'error' && typeof item.message === 'string') {
+      return { stream: 'stderr', text: item.message };
+    }
+    if (item.type === 'command_execution' || item.type === 'mcp_tool_call') {
+      return { stream: 'tool', text: `[${String(item.type)}] ${JSON.stringify(item).slice(0, 500)}` };
+    }
+  }
+
+  if (typeof obj.text === 'string') {
+    return { stream: 'assistant', text: obj.text, assistantText: obj.text };
+  }
+  if (typeof obj.content === 'string') {
+    return { stream: 'assistant', text: obj.content, assistantText: obj.content };
+  }
+  if (typeof obj.result === 'string') {
+    return { stream: 'assistant', text: obj.result, assistantText: obj.result };
+  }
+  if (eventType.includes('tool')) {
+    return { stream: 'tool', text: rawLine.slice(0, 600) };
+  }
+  return { stream: 'stdout', text: rawLine.slice(0, 600) };
+}
+
 export function buildAgentPrompt(params: {
   task: TaskRecord;
   agentId: AgentId;
@@ -142,17 +351,33 @@ export function buildAgentPrompt(params: {
   mcpUrl: string;
   busCliPath: string;
   verifyCommand?: string | null;
+  resumedSession?: boolean;
 }): string {
-  const { task, agentId, instruction, recentMessages, artifacts, mcpUrl, busCliPath, verifyCommand } = params;
+  const { task, agentId, instruction, recentMessages, artifacts, mcpUrl, busCliPath, verifyCommand, resumedSession } = params;
   const teammates = task.assignedAgents.filter((a) => a !== agentId).join(', ') || '无';
   const msgSummary = recentMessages
-    .slice(-8)
+    .slice(resumedSession ? -4 : -8)
     .map((m) => `- [${m.fromAgent} -> ${m.toAgent}] (${m.kind}${m.artifactId ? `, art:${m.artifactId}` : ''}): ${m.content.slice(0, 300)}`)
     .join('\n');
   const artSummary = artifacts
     .slice(0, 6)
     .map((a) => `- ${a.id} | ${a.kind} | ${a.title} (by ${a.author})`)
     .join('\n');
+
+  if (resumedSession) {
+    return [
+      `[续接会话 · 任务 ${task.id} · 角色 ${agentId}]`,
+      ``,
+      `## 本次新指令（优先以本轮指令为准，勿重复执行已完成的历史步骤）`,
+      instruction,
+      msgSummary ? `\n## 最近协作消息\n${msgSummary}` : '',
+      artSummary ? `\n## 共享黑板产物索引\n${artSummary}` : '',
+      ``,
+      `提示：通过已挂载的 MCP 工具（\`read_inbox\` / \`send_message\` / \`post_artifact\` 等）与队友或 \`human\` 通信。若本轮仅为简短确认或问答，直接按要求回复即可，无需额外改代码或重跑旧测试。`
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
 
   return [
     `你是 AIWork 多 Agent 编程工作台中的成员 **${agentId}**。`,
@@ -170,7 +395,7 @@ export function buildAgentPrompt(params: {
     artSummary ? `\n## 共享黑板产物索引\n${artSummary}` : '',
     ``,
     `## 跨 Agent 通信规范（重要）`,
-    `1. 优先通过已挂载的 MCP 服务 \`aiwork-bus\` (${mcpUrl}) 调用工具：`,
+    `1. 优先直接调用已挂载的 MCP 服务 \`aiwork-bus\`（${mcpUrl}；在部分客户端中工具名带 \`mcp__aiwork-bus__\` 前缀）：`,
     `   - \`read_inbox(task_id="${task.id}", agent_id="${agentId}")\``,
     `   - \`post_artifact(task_id="${task.id}", author="${agentId}", title=..., kind=..., content=...)\``,
     `   - \`send_message(task_id="${task.id}", from_agent="${agentId}", to_agent="codex|antigravity|deepseek|human", content=...)\``,
@@ -181,7 +406,7 @@ export function buildAgentPrompt(params: {
     `   \`node "${busCliPath}" send --task ${task.id} --from ${agentId} --to <target> --msg "<精简消息>"\``,
     `   \`node "${busCliPath}" artifact --task ${task.id} --author ${agentId} --kind spec --title "<标题>" --content "<内容>"\``,
     `   \`node "${busCliPath}" status --task ${task.id} --agent ${agentId} --status ready_for_merge --note "<说明>"\``,
-    `3. 保持发给队友的消息简短清晰，长文档或代码契约先用 post_artifact 存入黑板再引用 artifact_id。完成代码修改后请运行相关测试并总结改动。`
+    `3. 保持发给队友的消息简短清晰，长文档或代码契约先用 post_artifact 存入黑板再引用 artifact_id。仅当本轮涉及代码修改时运行相关测试并总结改动。`
   ]
     .filter(Boolean)
     .join('\n');
@@ -380,7 +605,7 @@ export class AgentRunnerManager {
     const command = resolved;
     let args: string[] = [];
     let feedStdin = false;
-    let modelPatchPath: string | undefined;
+    let runPatchPath: string | undefined;
     const legacy = splitModelArgs(agentConfig);
     const extraArgs = agentConfig.model ? legacy.args : agentConfig.extraArgs;
     const effectiveModel =
@@ -389,57 +614,51 @@ export class AgentRunnerManager {
       (agentConfig.id === 'antigravity' ? AGY_DEFAULT_MODEL : agentConfig.id === 'deepseek' ? 'deepseek-flash' : null);
 
     if (agentConfig.id === 'codex') {
-      args = [
-        'exec',
-        '--json',
-        '--cd',
+      args = buildCodexExecArgs({
         workingDir,
-        '--sandbox',
-        'workspace-write',
-        '--skip-git-repo-check',
-        '-c',
-        `mcp_servers.aiwork.url=${mcpUrl}`,
-        '-c',
-        'mcp_servers.aiwork.bearer_token_env_var=AIWORK_BUS_TOKEN',
-        '-c',
-        'mcp_servers.aiwork.default_tools_approval_mode=approve'
-      ];
-      if (repoGitDir) {
-        args.push('--add-dir', repoGitDir);
-      }
-      if (agentConfig.model) args.push('--model', agentConfig.model);
-      args.push(...extraArgs);
-      args.push('-'); // read prompt cleanly from stdin
+        repoGitDir,
+        mcpUrl,
+        model: agentConfig.model,
+        extraArgs,
+        previousSessionId
+      });
       feedStdin = true;
     } else if (agentConfig.id === 'deepseek') {
-      const dshPatchPath = path.join(path.dirname(input.busCliPath), 'dsh-headless-patch.yml');
+      const scriptsDir = path.dirname(input.busCliPath);
+      const dshPatchPath = path.join(scriptsDir, 'dsh-headless-patch.yml');
+      const mcpStdioPath = path.join(scriptsDir, 'aiwork-mcp-stdio.mjs');
       args = ['--profile', 'headless'];
       if (fs.existsSync(dshPatchPath)) {
         args.push('--patch', dshPatchPath);
       }
-      if (agentConfig.model) {
-        // Harness applies patches in order, including when it resumes a session.
-        const patchPath = path.join(os.tmpdir(), `aiwork-dsh-model-${randomUUID()}.yml`);
-        const patch = [{ id: 'agent-default-model', config: { provider: DSH_PROVIDER, model: agentConfig.model } }];
-        try {
-          fs.writeFileSync(patchPath, JSON.stringify(patch), { flag: 'wx' });
-        } catch {
-          const msg = '无法写入 DeepSeek 本轮运行的模型配置。';
-          onLog('stderr', msg);
-          return {
-            exitCode: 1,
-            summary: msg,
-            sessionId: null,
-            modelUsed: effectiveModel,
-            usage: emptyUsage,
-            durationMs: Date.now() - startedMs,
-            timedOut: false,
-            cancelled: false
-          };
-        }
-        modelPatchPath = patchPath;
-        args.push('--patch', patchPath);
+      // Harness applies patches in order, including when resuming a session.
+      // Mount the per-run authenticated stdio MCP bridge (and optional model override).
+      const patchPath = path.join(os.tmpdir(), `aiwork-dsh-run-${randomUUID()}.yml`);
+      const patch = buildDeepSeekRunPatch({
+        mcpStdioPath,
+        mcpUrl,
+        busToken: input.busToken,
+        workingDir,
+        model: agentConfig.model
+      });
+      try {
+        fs.writeFileSync(patchPath, JSON.stringify(patch), { flag: 'wx', mode: 0o600 });
+      } catch {
+        const msg = '无法写入 DeepSeek 本轮运行的 MCP/模型配置。';
+        onLog('stderr', msg);
+        return {
+          exitCode: 1,
+          summary: msg,
+          sessionId: null,
+          modelUsed: effectiveModel,
+          usage: emptyUsage,
+          durationMs: Date.now() - startedMs,
+          timedOut: false,
+          cancelled: false
+        };
       }
+      runPatchPath = patchPath;
+      args.push('--patch', patchPath);
       args.push('--json', '--permission-mode', 'danger-full-access', '--approval-policy', 'never');
       if (previousSessionId) {
         args.push('--session-id', previousSessionId);
@@ -470,7 +689,7 @@ export class AgentRunnerManager {
     const detectedProxy = agentConfig.id === 'antigravity' ? await detectLocalProxyUrl() : null;
     onLog(
       'system',
-      `启动 ${agentConfig.name}${agentConfig.model ? ` | 模型: ${agentConfig.model}` : ''} | 工作目录: ${workingDir}${detectedProxy ? ` | 自动代理: ${detectedProxy}` : ''}`
+      `启动 ${agentConfig.name}${agentConfig.model ? ` | 模型: ${agentConfig.model}` : ''}${previousSessionId ? ' | 续接会话' : ''} | 工作目录: ${workingDir}${detectedProxy ? ` | 自动代理: ${detectedProxy}` : ''}`
     );
 
     return new Promise<AdapterExecutionResult>((resolve) => {
@@ -550,104 +769,24 @@ export class AgentRunnerManager {
           onUsage?.(accumulatedUsage, Date.now() - startedMs);
         }
 
-        const eventType = String(obj.type ?? obj.event ?? '');
-        if (eventType === 'result' && obj.result && typeof obj.result === 'object') {
-          const r = obj.result as Record<string, unknown>;
-          const failed = (typeof r.error === 'string' && r.error) || (typeof r.status === 'string' && r.status !== 'SUCCESS');
-          if (failed) {
-            agyResultStatus = 'error';
-            lastAssistantText = typeof r.error === 'string' && r.error ? r.error : `Antigravity 结束状态：${r.status}`;
-            onLog('stderr', `[agy result error] ${lastAssistantText}`);
-          } else {
-            agyResultStatus = 'ok';
-            if (typeof r.response === 'string' && r.response) {
-              lastAssistantText = r.response;
-              onLog('assistant', r.response);
-            }
-          }
-          // agy can keep a background handle open after emitting the final result; give it 1.5s then clean exit
+        const classified = classifyAgentJsonEvent(obj, line, lastAssistantText);
+        if (classified.resultStatus) {
+          agyResultStatus = classified.resultStatus;
+        }
+        if (classified.assistantText !== undefined) {
+          lastAssistantText = classified.assistantText;
+        }
+        if (!classified.skipLog) {
+          onLog(classified.stream, classified.text);
+        }
+        if (classified.scheduleExit) {
+          // agy / codex can keep a background handle open after emitting the final result; give 1.5s then clean exit
           setTimeout(() => {
             if (this.running.has(input.runId)) {
               killProcessTree(child);
             }
           }, 1500);
-          return;
         }
-        if (eventType === 'final') {
-          if (obj.reason && typeof obj.reason === 'object') {
-            const reason = obj.reason as Record<string, unknown>;
-            if (reason.kind === 'error' && reason.error && typeof reason.error === 'object') {
-              agyResultStatus = 'error';
-              const errMsg = String((reason.error as Record<string, unknown>).message ?? line);
-              lastAssistantText = errMsg;
-              onLog('stderr', `[dsh error] ${errMsg}`);
-              return;
-            }
-          }
-          if (typeof obj.text === 'string' && obj.text) {
-            lastAssistantText = obj.text;
-            onLog('assistant', obj.text);
-            return;
-          }
-        }
-        if (eventType === 'error' && typeof obj.message === 'string') {
-          lastAssistantText = obj.message;
-          onLog('stderr', obj.message);
-          return;
-        }
-        if (eventType === 'turn.completed') {
-          agyResultStatus = 'ok';
-          onLog('stdout', line.slice(0, 600));
-          setTimeout(() => {
-            if (this.running.has(input.runId)) {
-              killProcessTree(child);
-            }
-          }, 1500);
-          return;
-        }
-        if (eventType === 'turn.failed' && obj.error && typeof obj.error === 'object') {
-          agyResultStatus = 'error';
-          const errMsg = String((obj.error as Record<string, unknown>).message ?? line);
-          lastAssistantText = errMsg;
-          onLog('stderr', `[turn.failed] ${errMsg}`);
-          return;
-        }
-        if (eventType === 'item.completed' && obj.item && typeof obj.item === 'object') {
-          const item = obj.item as Record<string, unknown>;
-          if (item.type === 'agent_message' && typeof item.text === 'string') {
-            lastAssistantText = item.text;
-            onLog('assistant', item.text);
-            return;
-          }
-          if (item.type === 'error' && typeof item.message === 'string') {
-            onLog('stderr', item.message);
-            return;
-          }
-          if (item.type === 'command_execution' || item.type === 'mcp_tool_call') {
-            onLog('tool', `[${String(item.type)}] ${JSON.stringify(item).slice(0, 500)}`);
-            return;
-          }
-        }
-        if (typeof obj.text === 'string') {
-          lastAssistantText = obj.text;
-          onLog('assistant', obj.text);
-          return;
-        }
-        if (typeof obj.content === 'string') {
-          lastAssistantText = obj.content;
-          onLog('assistant', obj.content);
-          return;
-        }
-        if (typeof obj.result === 'string') {
-          lastAssistantText = obj.result;
-          onLog('assistant', obj.result);
-          return;
-        }
-        if (eventType.includes('tool')) {
-          onLog('tool', line.slice(0, 600));
-          return;
-        }
-        onLog('stdout', line.slice(0, 600));
       };
 
       child.stdout.on('data', (chunk: string) => {
@@ -706,9 +845,9 @@ export class AgentRunnerManager {
         });
       });
     }).finally(() => {
-      if (modelPatchPath) {
+      if (runPatchPath) {
         try {
-          fs.unlinkSync(modelPatchPath);
+          fs.unlinkSync(runPatchPath);
         } catch {
           // The per-run patch no longer affects any invocation.
         }

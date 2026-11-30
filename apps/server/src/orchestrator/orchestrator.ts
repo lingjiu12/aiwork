@@ -194,6 +194,10 @@ export class WorkbenchOrchestrator {
       (updatedTask.projectId ? this.db.getProject(updatedTask.projectId) : null) ??
       this.db.findProjectByRepoPath(updatedTask.repoPath);
 
+    const workingDir = updatedTask.worktreePath ?? updatedTask.repoPath;
+    const repoGitDir = updatedTask.branchName ? path.join(path.resolve(updatedTask.repoPath), '.git') : null;
+    const previousSessionId = this.db.getLatestSessionId(taskId, agentId, workingDir);
+
     const fullPrompt = buildAgentPrompt({
       task: updatedTask,
       agentId,
@@ -202,7 +206,8 @@ export class WorkbenchOrchestrator {
       artifacts,
       mcpUrl,
       busCliPath: this.busCliPath,
-      verifyCommand: project?.verifyCommand ?? null
+      verifyCommand: project?.verifyCommand ?? null,
+      resumedSession: Boolean(previousSessionId)
     });
 
     const baseAgentCfg = settings.agents[agentId];
@@ -212,10 +217,6 @@ export class WorkbenchOrchestrator {
       effectiveAgentCfg.model ??
       splitModelArgs(effectiveAgentCfg).model ??
       (agentId === 'antigravity' ? AGY_DEFAULT_MODEL : agentId === 'deepseek' ? 'deepseek-flash' : null);
-
-    const workingDir = updatedTask.worktreePath ?? updatedTask.repoPath;
-    const repoGitDir = updatedTask.branchName ? path.join(path.resolve(updatedTask.repoPath), '.git') : null;
-    const previousSessionId = this.db.getLatestSessionId(taskId, agentId, workingDir);
 
     const run = this.db.createRun({
       taskId,
