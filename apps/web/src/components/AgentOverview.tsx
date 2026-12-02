@@ -18,24 +18,32 @@ const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '
 function QuotaRow({ metric }: { metric: QuotaMetric }) {
   const hasPercent = metric.remainingPercent != null;
   const reset = metric.resetsAt ? dateFormat.format(new Date(metric.resetsAt)) : null;
+  const low = hasPercent && metric.remainingPercent! <= 15;
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 text-[11px]">
-      <span className="truncate text-zinc-300" title={metric.label}>{metric.label}</span>
-      <span className="font-medium tabular-nums text-zinc-100">{hasPercent ? `剩余 ${metric.value}` : metric.value}</span>
+      <span className="truncate text-[var(--text-secondary)]" title={metric.label}>
+        {metric.label}
+      </span>
+      <span className="font-medium tabular-nums text-[var(--text-primary)]">
+        {hasPercent ? `剩余 ${metric.value}` : metric.value}
+      </span>
       {hasPercent && (
         <div
           role="progressbar"
           aria-label={`${metric.label} 剩余额度`}
           aria-valuenow={metric.remainingPercent}
-          className="h-1 overflow-hidden rounded-full bg-zinc-800"
+          className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-app)]"
         >
           <div
-            className={`h-full rounded-full ${metric.remainingPercent! <= 15 ? 'bg-amber-400' : 'bg-emerald-400'}`}
-            style={{ width: `${metric.remainingPercent}%` }}
+            className="h-full rounded-full transition-all"
+            style={{
+              width: `${metric.remainingPercent}%`,
+              background: low ? 'var(--warning)' : 'var(--success)'
+            }}
           />
         </div>
       )}
-      {reset && <span className="col-start-2 text-[10px] leading-none text-zinc-400">{reset} 重置</span>}
+      {reset && <span className="col-start-2 text-[10px] leading-none text-[var(--text-muted)]">{reset} 重置</span>}
     </div>
   );
 }
@@ -73,20 +81,29 @@ export function AgentOverview({ config, health, runtime, disconnected, onModelCh
     if (customModel?.trim()) void saveModel(customModel.trim());
   }
 
+  const statusColor = activeRuns ? 'var(--info)' : ready ? 'var(--success)' : 'var(--text-muted)';
+
   return (
-    <section aria-label={config.name} className="min-w-0 snap-start rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2.5">
+    <section
+      aria-label={config.name}
+      className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5"
+    >
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: config.color }} />
-          <h2 className="truncate text-xs font-semibold text-zinc-100">{config.name}</h2>
+          <h2 className="truncate text-xs font-semibold text-[var(--text-primary)]">{config.name}</h2>
         </div>
-        <span title={health?.hint ?? health?.version ?? undefined} className={`shrink-0 text-[10px] ${activeRuns ? 'text-sky-400' : ready ? 'text-emerald-400' : 'text-zinc-400'}`}>
+        <span
+          title={health?.hint ?? health?.version ?? undefined}
+          className="shrink-0 text-[10.5px] font-medium"
+          style={{ color: statusColor }}
+        >
           {statusLabel}
         </span>
       </div>
 
-      <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-zinc-400">
-        {customModel === null ? <label htmlFor={selectId}>模型</label> : <span>自定义模型</span>}
+      <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+        {customModel === null ? <label htmlFor={selectId}>默认模型</label> : <span>自定义模型</span>}
         <span>{modelListStatus}</span>
       </div>
       {customModel === null ? (
@@ -102,12 +119,16 @@ export function AgentOverview({ config, health, runtime, disconnected, onModelCh
               if (next === ':custom') setCustomModel(config.model ?? '');
               else void saveModel(next || null);
             }}
-            className="w-full appearance-none truncate rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 pr-7 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none disabled:opacity-60"
+            className="aw-input w-full appearance-none truncate px-2.5 py-1.5 pr-7 text-xs disabled:opacity-60"
           >
             <option value="">{defaultLabel}</option>
             {models.size > 0 && (
               <optgroup label={modelGroup}>
-                {Array.from(models, ([id, label]) => <option key={id} value={id}>{label === id ? id : `${label} · ${id}`}</option>)}
+                {Array.from(models, ([id, label]) => (
+                  <option key={id} value={id}>
+                    {label === id ? id : `${label} · ${id}`}
+                  </option>
+                ))}
               </optgroup>
             )}
             <optgroup label="自定义">
@@ -115,7 +136,7 @@ export function AgentOverview({ config, health, runtime, disconnected, onModelCh
               <option value=":custom">输入模型 ID…</option>
             </optgroup>
           </select>
-          <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-2 h-3 w-3 text-zinc-400" />
+          <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-2 h-3 w-3 text-[var(--text-muted)]" />
         </div>
       ) : (
         <form onSubmit={submitCustomModel} className="flex items-center gap-1">
@@ -128,38 +149,55 @@ export function AgentOverview({ config, health, runtime, disconnected, onModelCh
             placeholder="模型 ID"
             value={customModel}
             onChange={(event) => setCustomModel(event.target.value)}
-            onKeyDown={(event) => { if (event.key === 'Escape' && !saving) setCustomModel(null); }}
-            className="w-full min-w-0 rounded-lg border border-indigo-500 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:outline-none"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !saving) setCustomModel(null);
+            }}
+            className="aw-input w-full min-w-0 px-2 py-1.5 font-mono text-xs"
           />
-          <button type="submit" disabled={saving} aria-label="保存模型" className="rounded p-1.5 text-emerald-300 hover:bg-zinc-800 disabled:opacity-50">
+          <button
+            type="submit"
+            disabled={saving}
+            aria-label="保存模型"
+            className="rounded p-1.5 text-[var(--success)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
             <Check className="h-3.5 w-3.5" />
           </button>
-          <button type="button" disabled={saving} onClick={() => setCustomModel(null)} aria-label="取消模型编辑" className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => setCustomModel(null)}
+            aria-label="取消模型编辑"
+            className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+          >
             <X className="h-3.5 w-3.5" />
           </button>
         </form>
       )}
 
-      <div className="mt-2 space-y-1.5 border-t border-zinc-800 pt-2" title={quota?.message}>
-        <div className="flex justify-between gap-2 text-[10px] text-zinc-400">
+      <div className="mt-2 space-y-1.5 border-t border-[var(--border-subtle)] pt-2" title={quota?.message}>
+        <div className="flex justify-between gap-2 text-[10px] text-[var(--text-muted)]">
           <span>{quotaLabel[config.id]}</span>
           {quota?.updatedAt && (
-            <time dateTime={quota.updatedAt} className={stale ? 'text-amber-300' : ''}>
+            <time dateTime={quota.updatedAt} style={stale ? { color: 'var(--warning)' } : undefined}>
               {stale ? '上次获取' : '更新于'} {timeFormat.format(new Date(quota.updatedAt))}
             </time>
           )}
         </div>
-        {visibleMetrics.map((metric, index) => <QuotaRow key={`${metric.label}-${index}`} metric={metric} />)}
+        {visibleMetrics.map((metric, index) => (
+          <QuotaRow key={`${metric.label}-${index}`} metric={metric} />
+        ))}
         {extraMetrics.length > 0 && (
-          <details className="text-[11px] text-zinc-400">
-            <summary className="cursor-pointer hover:text-zinc-200">更多额度 ({extraMetrics.length})</summary>
+          <details className="text-[11px] text-[var(--text-secondary)]">
+            <summary className="cursor-pointer hover:text-[var(--text-primary)]">更多额度 ({extraMetrics.length})</summary>
             <div className="mt-1 space-y-1.5">
-              {extraMetrics.map((metric, index) => <QuotaRow key={`${metric.label}-${index}`} metric={metric} />)}
+              {extraMetrics.map((metric, index) => (
+                <QuotaRow key={`${metric.label}-${index}`} metric={metric} />
+              ))}
             </div>
           </details>
         )}
         {(disconnected || quota?.message || !quota) && (
-          <p className={`text-[11px] leading-relaxed ${stale ? 'text-amber-300' : 'text-zinc-400'}`}>
+          <p className="text-[11px] leading-relaxed" style={{ color: stale ? 'var(--warning)' : 'var(--text-muted)' }}>
             {disconnected ? '额度刷新失败，稍后重试。' : quota?.message ?? '正在读取额度…'}
           </p>
         )}

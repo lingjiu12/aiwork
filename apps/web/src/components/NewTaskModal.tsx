@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X, Rocket, GitBranch, FolderGit2, SlidersHorizontal, Terminal } from 'lucide-react';
 import type {
   AgentId,
@@ -31,10 +31,10 @@ interface Props {
   }) => Promise<void>;
 }
 
-const AGENTS: { id: AgentId; label: string; desc: string }[] = [
-  { id: 'codex', label: 'Codex CLI', desc: '编码 / 单测主力' },
-  { id: 'antigravity', label: 'Antigravity (agy)', desc: '架构 / 拆解 / 审查' },
-  { id: 'deepseek', label: 'DeepSeek Harness', desc: '并行开发 / 重构' }
+const AGENTS: { id: AgentId; label: string; desc: string; dotVar: string }[] = [
+  { id: 'codex', label: 'Codex CLI', desc: '编码 / 单测主力', dotVar: 'var(--agent-codex)' },
+  { id: 'antigravity', label: 'Antigravity (agy)', desc: '架构 / 拆解 / 审查', dotVar: 'var(--agent-agy)' },
+  { id: 'deepseek', label: 'DeepSeek Harness', desc: '并行开发 / 重构', dotVar: 'var(--agent-ds)' }
 ];
 
 const MODES: { id: WorkflowMode; label: string; desc: string }[] = [
@@ -65,6 +65,14 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
   const [autoStart, setAutoStart] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, submitting]);
 
   const activeProject = projects.find((p) => p.id === selectedProjectId) ?? null;
 
@@ -129,34 +137,59 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-      <div className="w-full max-w-2xl rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <Rocket className="h-5 w-5 text-indigo-400" />
-            <h2 className="text-base font-semibold text-zinc-100">派发新编程任务</h2>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 backdrop-blur-xs"
+      style={{ background: 'var(--bg-backdrop)' }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose();
+      }}
+    >
+      <div className="aw-popover flex w-full max-w-2xl max-h-[90vh] flex-col overflow-hidden rounded-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Rocket className="h-4.5 w-4.5 text-[var(--accent)]" />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">派发新编程任务</h2>
           </div>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 p-6 max-h-[82vh] overflow-y-auto">
+        <form onSubmit={handleSubmit} className="space-y-4 overflow-y-auto p-5">
           {error && (
-            <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            <div
+              className="rounded-lg border px-3 py-2 text-xs"
+              style={{
+                borderColor: 'var(--danger-border)',
+                background: 'var(--danger-soft)',
+                color: 'var(--danger)'
+              }}
+            >
               {error}
             </div>
           )}
 
           {/* Project Selector */}
-          <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                <FolderGit2 className="h-3.5 w-3.5 text-indigo-400" />
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                <FolderGit2 className="h-3.5 w-3.5 text-[var(--accent)]" />
                 选择项目仓库
               </label>
               {activeProject?.isGitRepo && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px]"
+                  style={{
+                    borderColor: 'var(--success-border)',
+                    background: 'var(--success-soft)',
+                    color: 'var(--success)'
+                  }}
+                >
                   <GitBranch className="h-2.5 w-2.5" />
                   {activeProject.currentBranch}
                   {activeProject.dirtyCount > 0 ? ` · ${activeProject.dirtyCount} 未提交` : ''}
@@ -164,11 +197,11 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <select
                 value={selectedProjectId}
                 onChange={(e) => handleSelectProject(e.target.value)}
-                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                className="aw-input px-3 py-2 text-xs"
               >
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -185,82 +218,87 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                   setSelectedProjectId(':custom');
                 }}
                 placeholder="输入本地 Git 仓库路径"
-                className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                className="aw-input px-3 py-2 font-mono text-xs"
               />
             </div>
 
             {activeProject?.verifyCommand && (
-              <div className="flex items-center gap-1.5 text-[11px] text-indigo-300">
-                <Terminal className="h-3 w-3 shrink-0" />
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                <Terminal className="h-3 w-3 shrink-0 text-[var(--accent)]" />
                 <span>自动注入项目验证命令：</span>
-                <code className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono">{activeProject.verifyCommand}</code>
+                <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-code)] px-1.5 py-0.5 font-mono text-[var(--text-primary)]">
+                  {activeProject.verifyCommand}
+                </code>
               </div>
             )}
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">任务标题</label>
+            <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">任务标题</label>
             <input
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="例如：为登录模块新增 JWT 刷新接口并补齐单元测试"
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+              className="aw-input w-full px-3 py-2 text-sm"
             />
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">需求描述 / 验收标准</label>
+            <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">需求描述 / 验收标准</label>
             <textarea
               rows={3}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="描述目标文件、预期行为、需要通过的测试命令等..."
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+              className="aw-input w-full px-3 py-2 text-sm"
             />
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">协作模式</label>
-            <div className="grid grid-cols-3 gap-2">
-              {MODES.map((m) => (
-                <button
-                  type="button"
-                  key={m.id}
-                  onClick={() => {
-                    setWorkflowMode(m.id);
-                    if (m.id === 'parallel_split') setIsolationMode('per_agent');
-                  }}
-                  className={`rounded-xl border p-3 text-left transition ${
-                    workflowMode === m.id
-                      ? 'border-indigo-500 bg-indigo-500/15 text-zinc-100'
-                      : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
-                  }`}
-                >
-                  <div className="text-xs font-semibold">{m.label}</div>
-                  <div className="mt-1 text-[11px] leading-relaxed text-zinc-400">{m.desc}</div>
-                </button>
-              ))}
+            <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">协作模式</label>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {MODES.map((m) => {
+                const active = workflowMode === m.id;
+                return (
+                  <button
+                    type="button"
+                    key={m.id}
+                    onClick={() => {
+                      setWorkflowMode(m.id);
+                      if (m.id === 'parallel_split') setIsolationMode('per_agent');
+                    }}
+                    className={`rounded-xl border p-3 text-left transition ${
+                      active
+                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">{m.label}</div>
+                    <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">{m.desc}</div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           {/* Worktree Isolation Mode */}
           <div>
             <div className="mb-1.5 flex items-center justify-between">
-              <label className="text-xs font-medium text-zinc-300">工作树隔离方式</label>
-              <span className="text-[10px] text-zinc-500">任务创建后不可切换</span>
+              <label className="text-xs font-medium text-[var(--text-secondary)]">工作树隔离方式</label>
+              <span className="text-[10.5px] text-[var(--text-muted)]">任务创建后不可切换</span>
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => setIsolationMode('shared')}
                 className={`rounded-xl border p-3 text-left transition ${
                   isolationMode === 'shared'
-                    ? 'border-indigo-500 bg-indigo-500/15 text-zinc-100'
-                    : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
+                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
                 }`}
               >
-                <div className="text-xs font-semibold">共享工作树（接力协作）</div>
-                <div className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+                <div className="text-xs font-semibold text-[var(--text-primary)]">共享工作树（接力协作）</div>
+                <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
                   所有 Agent 共享同一任务分支，适合 Plan → Code → Review 接力。
                 </div>
               </button>
@@ -269,21 +307,21 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                 onClick={() => setIsolationMode('per_agent')}
                 className={`rounded-xl border p-3 text-left transition ${
                   isolationMode === 'per_agent'
-                    ? 'border-emerald-500 bg-emerald-500/15 text-zinc-100'
-                    : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
+                    ? 'border-[var(--success-border)] bg-[var(--success-soft)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
                 }`}
               >
-                <div className="text-xs font-semibold">按 Agent 独立工作树（并行 / 赛马）</div>
-                <div className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+                <div className="text-xs font-semibold text-[var(--text-primary)]">按 Agent 独立工作树（并行 / 赛马）</div>
+                <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
                   每位 Agent 独占一条独立分支，物理防冲突，支持 AI 对比评审与分步合并。
                 </div>
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-zinc-300">参与 Agent（可多选）</label>
+              <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">参与 Agent（可多选）</label>
               <div className="space-y-1.5">
                 {AGENTS.map((a) => {
                   const active = assignedAgents.includes(a.id);
@@ -294,12 +332,15 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                       onClick={() => toggleAgent(a.id)}
                       className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition ${
                         active
-                          ? 'border-emerald-500/50 bg-emerald-500/10 text-zinc-100'
-                          : 'border-zinc-800 bg-zinc-950 text-zinc-500 hover:border-zinc-700'
+                          ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)]'
                       }`}
                     >
-                      <span className="font-medium">{a.label}</span>
-                      <span className="text-[11px] text-zinc-400">{a.desc}</span>
+                      <span className="flex items-center gap-2 font-medium">
+                        <span className="h-2 w-2 rounded-full" style={{ background: a.dotVar }} />
+                        {a.label}
+                      </span>
+                      <span className="text-[11px] text-[var(--text-muted)]">{a.desc}</span>
                     </button>
                   );
                 })}
@@ -308,7 +349,7 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
 
             <div className="space-y-4">
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
                   {isolationMode === 'per_agent' && assignedAgents.length > 1
                     ? '默认主责 Agent（并行模式会同时启动全部已选）'
                     : '首棒负责 Agent（Lead）'}
@@ -316,7 +357,7 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                 <select
                   value={leadAgent}
                   onChange={(e) => setLeadAgent(e.target.value as AgentId)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  className="aw-input w-full px-3 py-2 text-xs"
                 >
                   {assignedAgents.map((id) => (
                     <option key={id} value={id}>
@@ -327,9 +368,9 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
               </div>
 
               <div>
-                <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-zinc-300">
-                  <span>防死循环熔断上限（互聊接力轮数）</span>
-                  <span className="font-mono text-indigo-400">{maxHops} 轮</span>
+                <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+                  <span>防死循环熔断上限</span>
+                  <span className="font-mono font-semibold text-[var(--text-primary)]">{maxHops} 轮</span>
                 </label>
                 <input
                   type="range"
@@ -337,16 +378,16 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                   max={16}
                   value={maxHops}
                   onChange={(e) => setMaxHops(Number(e.target.value))}
-                  className="w-full accent-indigo-500"
+                  className="w-full accent-[var(--accent)]"
                 />
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={autoStart}
                   onChange={(e) => setAutoStart(e.target.checked)}
-                  className="rounded border-zinc-700 bg-zinc-950 accent-indigo-500"
+                  className="accent-[var(--accent)]"
                 />
                 {isolationMode === 'per_agent' && assignedAgents.length > 1
                   ? '创建后立即并行启动全部已选 Agent'
@@ -356,17 +397,17 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
           </div>
 
           {/* Task-level Per-Agent Model Overrides */}
-          <div className="rounded-xl border border-zinc-800 bg-zinc-950/50 p-3">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
             <button
               type="button"
               onClick={() => setShowModelOverrides((v) => !v)}
-              className="flex w-full items-center justify-between text-xs font-medium text-zinc-300"
+              className="flex w-full items-center justify-between text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               <span className="flex items-center gap-1.5">
-                <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent)]" />
                 任务级角色模型覆盖（可选，不影响全局默认）
               </span>
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[11px] text-[var(--text-muted)]">
                 {Object.values(modelOverrides).filter(Boolean).length > 0
                   ? `已覆盖 ${Object.values(modelOverrides).filter(Boolean).length} 个角色`
                   : showModelOverrides
@@ -376,13 +417,13 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
             </button>
 
             {showModelOverrides && (
-              <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5 border-t border-zinc-800 pt-3">
+              <div className="mt-3 grid grid-cols-1 gap-2.5 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-3">
                 {assignedAgents.map((id) => {
                   const globalModel = settings.agents[id].model ?? agentRuntime?.[id]?.defaultModel ?? '配置默认';
                   const options = agentRuntime?.[id]?.models ?? [];
                   return (
                     <div key={id}>
-                      <label className="mb-1 block text-[11px] font-medium text-zinc-300">
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                         {AGENTS.find((a) => a.id === id)?.label ?? id}
                       </label>
                       <select
@@ -393,7 +434,7 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
                             [id]: e.target.value || null
                           }))
                         }
-                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                        className="aw-input w-full px-2.5 py-1.5 text-[11px]"
                       >
                         <option value="">跟随全局 ({globalModel})</option>
                         {options.map((m) => (
@@ -409,20 +450,13 @@ export function NewTaskModal({ projects, activeProjectId, settings, agentRuntime
             )}
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-zinc-800">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
-            >
+          <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-4">
+            <button type="button" onClick={onClose} disabled={submitting} className="aw-btn px-3.5 py-2">
               取消
             </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-            >
-              {submitting ? '正在创建...' : '创建并派发'}
+            <button type="submit" disabled={submitting} className="aw-btn aw-btn-primary px-4 py-2">
+              <Rocket className="h-3.5 w-3.5" />
+              {submitting ? '创建中…' : autoStart ? '创建并立即启动' : '仅创建任务'}
             </button>
           </div>
         </form>
