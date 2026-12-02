@@ -48,9 +48,26 @@ export interface AdapterExecutionResult {
 }
 
 export function resolveBinary(configuredPath: string, agentId: AgentId): string | null {
-  if (configuredPath && fs.existsSync(configuredPath)) {
-    return configuredPath;
+  if (configuredPath && fs.statSync(configuredPath, { throwIfNoEntry: false })?.isFile()) {
+    return path.resolve(configuredPath);
   }
+  // An explicit location must not silently launch another installation.
+  if (path.isAbsolute(configuredPath) || /[\\/]/.test(configuredPath)) return null;
+
+  const pathEnv = (process.env.PATH ?? '').split(path.delimiter);
+  const names = process.platform === 'win32'
+    ? [configuredPath, `${configuredPath}.exe`, `${configuredPath}.cmd`, `${configuredPath}.bat`]
+    : [configuredPath];
+  for (const dir of pathEnv) {
+    if (!dir) continue;
+    for (const name of names) {
+      if (!name) continue;
+      const full = path.join(dir, name);
+      if (fs.statSync(full, { throwIfNoEntry: false })?.isFile()) return full;
+    }
+  }
+  const defaultCommand = { codex: 'codex', antigravity: 'agy', deepseek: 'dsh' }[agentId];
+  if (configuredPath.toLowerCase().replace(/\.(exe|cmd|bat)$/i, '') !== defaultCommand) return null;
 
   // Common Windows fallback locations
   const candidates: string[] = [];
@@ -78,20 +95,6 @@ export function resolveBinary(configuredPath: string, agentId: AgentId): string 
     if (fs.existsSync(c)) return c;
   }
 
-  // Check PATH entries
-  const pathEnv = (process.env.PATH ?? '').split(path.delimiter);
-  const names =
-    process.platform === 'win32'
-      ? [configuredPath, `${configuredPath}.exe`, `${configuredPath}.cmd`, `${configuredPath}.bat`]
-      : [configuredPath];
-  for (const dir of pathEnv) {
-    if (!dir) continue;
-    for (const name of names) {
-      if (!name || path.isAbsolute(name)) continue;
-      const full = path.join(dir, name);
-      if (fs.existsSync(full)) return full;
-    }
-  }
   return null;
 }
 

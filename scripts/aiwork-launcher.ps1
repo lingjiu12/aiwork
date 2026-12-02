@@ -42,7 +42,10 @@ function Stop-AIWorkInstance {
     $savedPid = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
     if ($savedPid -match '^\d+$') {
       $proc = Get-Process -Id ([int]$savedPid) -ErrorAction SilentlyContinue
-      if ($proc -and $proc.ProcessName -eq 'node') {
+      $processInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$savedPid" -ErrorAction SilentlyContinue
+      # A stale PID may now belong to an unrelated Node process.
+      if ($proc -and $proc.ProcessName -eq 'node' -and $processInfo.CommandLine -and
+          $processInfo.CommandLine.IndexOf($serverEntry, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         $stopped = $true
       }

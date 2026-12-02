@@ -253,6 +253,7 @@ export type RunLogStream = 'stdout' | 'stderr' | 'tool' | 'assistant' | 'system'
 
 export interface RunLogEntry {
   id: string;
+  sequence?: number;
   runId: string;
   taskId: string;
   agentId: AgentId;
@@ -270,6 +271,7 @@ export interface RunLogQuery {
 
 export interface RunLogsPageResponse {
   runId: string;
+  snapshotSequence?: number;
   logs: RunLogEntry[];
   olderLogs: boolean;
   totalCount: number;

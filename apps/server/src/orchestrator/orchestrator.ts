@@ -90,10 +90,16 @@ export class WorkbenchOrchestrator {
           (!existing.branchName && path.relative(existing.worktreePath, latest.repoPath))) {
         return this.blockWorkspace(latest, `${agentId} 的独立工作树不可用，请恢复原工作树和分支后重新派发。`);
       }
-      if (existing.branchName || !await this.git.hasCommits(latest.repoPath)) return latest;
+      if (existing.branchName) return latest;
+      if (!await this.git.hasCommits(latest.repoPath)) {
+        return this.blockWorkspace(latest, '独立工作树模式需要已有提交的 Git 仓库，无法在原目录提供分支隔离。');
+      }
     }
 
     const wt = await this.git.ensureWorktree(latest.repoPath, latest.id, agentId);
+    if (!wt.branchName) {
+      return this.blockWorkspace(latest, '独立工作树模式需要已有提交的 Git 仓库，无法在原目录提供分支隔离。');
+    }
     const refreshed = this.db.getTask(latest.id)!;
     const record: AgentWorkspaceRecord = {
       agentId,

@@ -26,16 +26,24 @@ export function createWorkbenchMcpServer(db: WorkbenchDB, bus: WorkbenchEventBus
 
   mcp.tool(
     'get_task_context',
-    '获取当前任务的说明、分支/工作树路径、协作角色、最新消息与共享黑板产物摘要。',
+    '获取当前任务上下文与共享黑板产物摘要；传入 artifact_id 可读取该任务中指定产物的完整内容。',
     {
-      task_id: z.string().describe('任务 ID，例如 task-a1b2c3d4')
+      task_id: z.string().describe('任务 ID，例如 task-a1b2c3d4'),
+      artifact_id: z.string().optional().describe('可选：需要读取完整内容的共享黑板产物 ID')
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    async ({ task_id }) => {
+    async ({ task_id, artifact_id }) => {
       if (!mayAct(task_id)) return denied();
       const task = db.getTask(task_id);
       if (!task) {
         return { content: [{ type: 'text', text: JSON.stringify({ error: `Task not found: ${task_id}` }) }] };
+      }
+      if (artifact_id) {
+        const artifact = db.getArtifact(artifact_id);
+        if (!artifact || artifact.taskId !== task_id) {
+          return { isError: true, content: [{ type: 'text', text: '当前任务中不存在该共享黑板产物。' }] };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ artifact }, null, 2) }] };
       }
       const messages = db.listMessages(task_id, 20);
       const artifacts = db.listArtifacts(task_id).map((a) => ({

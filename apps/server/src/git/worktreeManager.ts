@@ -201,34 +201,28 @@ export class GitWorktreeManager {
       };
     }
 
-    const statusRes = await this.git(targetDir, ['status', '--short']);
+    const statusRes = await this.git(targetDir, ['status', '--short', '--untracked-files=all']);
     const statusLines = statusRes.stdout ? statusRes.stdout.split(/\r?\n/).filter(Boolean) : [];
 
     let diffStat = '';
     let diffText = '';
-    if (baseBranch && branchName) {
-      try {
-        const statRes = await this.git(targetDir, ['diff', '--stat', baseBranch]);
-        diffStat = statRes.stdout;
-        const fullDiff = await this.git(targetDir, ['diff', baseBranch]);
-        diffText = fullDiff.stdout;
-      } catch {
-        const fallback = await this.git(targetDir, ['diff']);
-        diffText = fallback.stdout;
-      }
-    } else {
-      const statRes = await this.git(targetDir, ['diff', '--stat']);
-      diffStat = statRes.stdout;
-      const fullDiff = await this.git(targetDir, ['diff']);
-      diffText = fullDiff.stdout;
+    const hasHead = await this.hasCommits(targetDir);
+    // A scratch index includes staged, unstaged and new files without changing the user's index.
+    const commit = statusLines.length ? await this.snapshotWorktree(targetDir) : (hasHead ? 'HEAD' : null);
+    if (commit) {
+      const baseline = baseBranch && branchName
+        ? (await this.git(targetDir, ['merge-base', baseBranch, commit])).stdout
+        : hasHead ? 'HEAD' : null;
+      const diffArgs = baseline ? ['diff', baseline, commit] : ['diff-tree', '--root', '--no-commit-id', '-r', commit];
+      diffStat = (await this.git(targetDir, [...diffArgs, '--stat'])).stdout;
+      diffText = (await this.git(targetDir, [...diffArgs, '-p'])).stdout;
     }
 
-    // Also include untracked file preview hints if working tree has new files not yet committed
     let mergeCheck: DiffReport['mergeCheck'];
     if (baseBranch && branchName && fs.existsSync(repoPath)) {
       try {
-        const commit = statusLines.length ? await this.snapshotWorktree(targetDir) : branchName;
-        await this.git(repoPath, ['merge-tree', '--write-tree', baseBranch, commit]);
+        const mergeCommit = commit === 'HEAD' ? branchName : commit!;
+        await this.git(repoPath, ['merge-tree', '--write-tree', baseBranch, mergeCommit]);
         mergeCheck = { clean: true, message: `可无冲突合并到 ${baseBranch}` };
       } catch (err) {
         const msg = this.gitErrorText(err);
@@ -264,10 +258,11 @@ export class GitWorktreeManager {
       GIT_COMMITTER_NAME: 'AIWork', GIT_COMMITTER_EMAIL: 'preview@aiwork.local'
     };
     try {
-      await this.git(worktree, ['read-tree', 'HEAD'], env);
+      const hasHead = await this.hasCommits(worktree);
+      await this.git(worktree, hasHead ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], env);
       await this.git(worktree, ['add', '-A'], env);
       const tree = await this.git(worktree, ['write-tree'], env);
-      const commit = await this.git(worktree, ['commit-tree', tree.stdout, '-p', 'HEAD', '-m', 'AIWork merge preview'], env);
+      const commit = await this.git(worktree, ['commit-tree', tree.stdout, ...(hasHead ? ['-p', 'HEAD'] : []), '-m', 'AIWork merge preview'], env);
       return commit.stdout;
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });

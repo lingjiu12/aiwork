@@ -4,24 +4,244 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   buildAgentPrompt,
   buildCodexExecArgs,
   buildDeepSeekRunPatch,
-  classifyAgentJsonEvent
+  classifyAgentJsonEvent,
+  resolveBinary
 } from '../adapters/agentAdapters.js';
 import { splitModelArgs } from '../adapters/agentModels.js';
 import { spawnCli } from '../adapters/cliProcess.js';
 import { parseAgyModels, parseAgyUsage } from '../adapters/agentRuntime.js';
 import { estimateRunCost, extractUsageFromEvent } from '../billing/pricing.js';
 import { createServer } from '../index.js';
+import { WorkbenchDB } from '../db/database.js';
+import { GitWorktreeManager } from '../git/worktreeManager.js';
 import type { ServerEvent } from '../types.js';
 
 function createTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
+
+test('Directory leases cover equivalent Windows paths and repository-wide reservations', (t) => {
+  const tmpDir = createTempDir('aiwork-lease-regression-');
+  const db = new WorkbenchDB(path.join(tmpDir, 'test.sqlite'));
+  t.after(() => { db.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const task = db.createTask({ title: 'Leases', description: 'Paths', repoPath: tmpDir,
+    workflowMode: 'direct', assignedAgents: ['codex', 'deepseek'], leadAgent: 'codex' });
+  db.reservePaths({ taskId: task.id, agentId: 'codex', paths: ['src/'], reason: 'editing' });
+  for (const candidate of ['src/file.ts', './src/file.ts', 'src/../src/file.ts', ...(process.platform === 'win32' ? ['SRC/file.ts'] : [])]) {
+    const result = db.reservePaths({ taskId: task.id, agentId: 'deepseek', paths: [candidate], reason: 'editing' });
+    assert.equal(result.granted.length, 0, candidate);
+    assert.equal(result.conflicts.length, 1, candidate);
+  }
+  assert.equal(db.releasePaths(task.id, 'codex', ['./src\\']), 1);
+  db.reservePaths({ taskId: task.id, agentId: 'codex', paths: ['.'], reason: 'whole repository' });
+  assert.equal(db.reservePaths({ taskId: task.id, agentId: 'deepseek', paths: ['other.ts'], reason: 'editing' }).conflicts.length, 1);
+});
+
+test('Restart backfill preserves recorded tokens and costs while repairing duration', (t) => {
+  const tmpDir = createTempDir('aiwork-backfill-regression-');
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  let db = new WorkbenchDB(dbPath);
+  t.after(() => { db.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const task = db.createTask({ title: 'Billing', description: 'History', repoPath: tmpDir,
+    workflowMode: 'direct', assignedAgents: ['deepseek'], leadAgent: 'deepseek' });
+  const run = db.createRun({ taskId: task.id, agentId: 'deepseek', trigger: 'manual', prompt: 'test' });
+  const usage = { inputTokens: 100, cachedTokens: 200, outputTokens: 50, reasoningTokens: 10, totalTokens: 350 };
+  const costs = estimateRunCost('deepseek', null, usage);
+  db.updateRun(run.id, { ...usage, ...costs, status: 'completed', durationMs: 0,
+    endedAt: new Date(Date.parse(run.startedAt) + 2000).toISOString() });
+  db.close();
+  db = new WorkbenchDB(dbPath);
+  const restored = db.getRun(run.id)!;
+  for (const [key, value] of Object.entries({ ...usage, ...costs })) assert.equal(restored[key as keyof typeof restored], value, key);
+  assert.equal(restored.durationMs, 2000);
+});
+
+test('Diff includes new files, excludes unrelated base commits, and leaves the real index untouched', async (t) => {
+  const tmpDir = createTempDir('aiwork-diff-regression-');
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const gitCmd = (...args: string[]) => execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  gitCmd('init', '-b', 'main');
+  gitCmd('config', 'user.name', 'AIWork Test');
+  gitCmd('config', 'user.email', 'test@aiwork.local');
+  fs.writeFileSync(path.join(tmpDir, '.gitignore'), '.worktrees/\n');
+  gitCmd('add', '.gitignore');
+  gitCmd('commit', '-m', 'init');
+  const git = new GitWorktreeManager();
+  const wt = await git.ensureWorktree(tmpDir, 'task-diff-regression');
+  fs.writeFileSync(path.join(wt.worktreePath, 'new-file.ts'), 'export const added = true;\n');
+  fs.writeFileSync(path.join(tmpDir, 'base-only.ts'), 'export const unrelated = true;\n');
+  gitCmd('add', 'base-only.ts');
+  gitCmd('commit', '-m', 'unrelated base change');
+  const report = await git.getDiff(tmpDir, wt.worktreePath, wt.branchName, wt.baseBranch);
+  assert.match(report.diffText, /\+export const added = true/);
+  assert.doesNotMatch(report.diffText, /base-only\.ts/);
+  assert.match(report.diffStat, /new-file\.ts/);
+  assert.equal(execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: wt.worktreePath, encoding: 'utf8' }), '');
+});
+
+test('Settings rejects malformed values without corrupting dispatch configuration', async (t) => {
+  const tmpDir = createTempDir('aiwork-settings-regression-');
+  const { app, db } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite') });
+  t.after(async () => { await app.close(); db.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const original = db.getSettings();
+  for (const payload of [{ agents: { codex: { extraArgs: null } } }, { maxAgentHops: -1 },
+    { runTimeoutSec: 0 }, { agents: { codex: { id: 'deepseek' } } }, { autoWakeup: 'yes' }, null]) {
+    const response = await app.inject({ method: 'PUT', url: '/api/settings', payload: JSON.stringify(payload), headers: { 'content-type': 'application/json' } });
+    assert.equal(response.statusCode, 400, JSON.stringify(payload));
+    assert.deepEqual(db.getSettings(), original);
+  }
+});
+
+test('Per-agent isolation refuses a directory that cannot create isolated Git worktrees', async (t) => {
+  const tmpDir = createTempDir('aiwork-isolation-regression-');
+  const { app, db, runners, orchestrator } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite') });
+  t.after(async () => { await app.close(); db.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  let executed = false;
+  runners.execute = async () => { executed = true; throw new Error('Must not execute'); };
+  const task = db.createTask({ title: 'Isolation', description: 'Independent agents', repoPath: tmpDir,
+    workflowMode: 'parallel_split', isolationMode: 'per_agent', assignedAgents: ['codex', 'deepseek'], leadAgent: 'codex' });
+  await assert.rejects(orchestrator.dispatchAgent(task.id, 'codex', 'implement'), /独立|隔离/);
+  assert.equal(executed, false);
+  assert.equal(db.getTask(task.id)?.status, 'blocked');
+  db.updateTask(task.id, { agentWorkspaces: { codex: { agentId: 'codex', worktreePath: tmpDir,
+    branchName: null, baseBranch: null, status: 'active' } } });
+  await assert.rejects(orchestrator.dispatchAgent(task.id, 'codex', 'retry historical fallback'), /独立|隔离/);
+  assert.equal(executed, false);
+});
+
+test('CLI discovery respects an explicit path and a configured command on PATH', () => {
+  assert.equal(resolveBinary(path.join(os.tmpdir(), 'aiwork-missing-cli', 'codex.exe'), 'codex'), null);
+  assert.equal(path.resolve(resolveBinary('node', 'codex')!), path.resolve(process.execPath));
+});
+
+test('Deleting a task cleans merged per-agent worktrees retained by cleanup=false', async (t) => {
+  const tmpDir = createTempDir('aiwork-retained-worktree-');
+  const repoDir = path.join(tmpDir, 'repo');
+  fs.mkdirSync(repoDir);
+  const cmd = (...args: string[]) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  cmd('init', '-b', 'main');
+  cmd('config', 'user.name', 'AIWork Test');
+  cmd('config', 'user.email', 'test@aiwork.local');
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), '.worktrees/\n');
+  cmd('add', '.gitignore');
+  cmd('commit', '-m', 'init');
+  const { app, db, orchestrator } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite') });
+  t.after(async () => { await app.close(); db.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const task = db.createTask({ title: 'Retained worktree', description: 'Cleanup', repoPath: repoDir,
+    workflowMode: 'direct', isolationMode: 'per_agent', assignedAgents: ['codex'], leadAgent: 'codex' });
+  const prepared = await orchestrator.ensureAgentWorkspace(task, 'codex');
+  const ws = prepared.agentWorkspaces.codex!;
+  fs.writeFileSync(path.join(ws.worktreePath, 'added.txt'), 'new content\n');
+  const merged = await app.inject({ method: 'POST', url: `/api/tasks/${task.id}/merge`, payload: { agentId: 'codex', cleanup: false } });
+  assert.equal(merged.statusCode, 200);
+  assert.equal(fs.existsSync(ws.worktreePath), true);
+  assert.equal(db.getTask(task.id)?.agentWorkspaces.codex?.status, 'merged');
+  const removed = await app.inject({ method: 'DELETE', url: `/api/tasks/${task.id}` });
+  assert.equal(removed.statusCode, 200);
+  assert.equal(fs.existsSync(ws.worktreePath), false);
+  assert.equal(cmd('branch', '--list', ws.branchName!), '');
+});
+
+test('MCP can retrieve a complete referenced artifact and rejects artifacts from another task', async (t) => {
+  const tmpDir = createTempDir('aiwork-artifact-regression-');
+  const { app, db } = await createServer({ dbPath: path.join(tmpDir, 'test.sqlite'), busToken: 'artifact-test-token' });
+  t.after(async () => { await app.close(); db.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const makeTask = () => db.createTask({ title: 'Contract', description: 'Full content', repoPath: tmpDir,
+    workflowMode: 'direct', assignedAgents: ['codex'], leadAgent: 'codex' });
+  const task = makeTask();
+  const content = 'Contract details\n'.repeat(100) + 'MANDATORY_END_OF_CONTRACT';
+  const artifact = db.createArtifact({ taskId: task.id, author: 'human', title: 'Full contract', kind: 'contract', content });
+  const call = (artifactId: string) => app.inject({ method: 'POST', url: '/mcp', headers: {
+    authorization: 'Bearer artifact-test-token', accept: 'application/json, text/event-stream'
+  }, payload: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+    name: 'get_task_context', arguments: { task_id: task.id, artifact_id: artifactId }
+  } } });
+  const response = await call(artifact.id);
+  assert.equal(response.statusCode, 200);
+  assert.equal(JSON.parse(response.json().result.content[0].text).artifact.content, content);
+  const foreign = db.createArtifact({ taskId: makeTask().id, author: 'human', title: 'Other task', kind: 'note', content: 'private' });
+  assert.equal((await call(foreign.id)).json().result.isError, true);
+});
+
+test('Default verification migrates Windows PowerShell-incompatible command chains', { skip: process.platform !== 'win32' }, (t) => {
+  const tmpDir = createTempDir('aiwork-verify-default-');
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  let db = new WorkbenchDB(dbPath);
+  t.after(() => { db.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const project = db.listProjects()[0];
+  db.updateProject(project.id, { verifyCommand: 'npm.cmd run build && npm.cmd run test' });
+  db.close();
+  db = new WorkbenchDB(dbPath);
+  const command = db.getProject(project.id)!.verifyCommand!;
+  const script = `[void][System.Management.Automation.ScriptBlock]::Create('${command.replaceAll("'", "''")}')`;
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'pipe', windowsHide: true });
+});
+
+test('Diff viewer decodes Git-quoted UTF-8 paths and keeps hunk line numbers accurate', async () => {
+  const componentUrl = new URL('../../../web/src/components/DiffViewer.tsx', import.meta.url).href;
+  const { parseUnifiedDiff } = await import(componentUrl);
+  const report = parseUnifiedDiff('diff --git "a/\\344\\270\\255\\346\\226\\207 file.ts" "b/\\344\\270\\255\\346\\226\\207 file.ts"\n' +
+    'index 1111111..2222222 100644\n--- "a/old"\n+++ "b/new"\n@@ -1 +1 @@\n-old\n+new\n');
+  assert.equal(report[0].path, '中文 file.ts');
+  assert.equal(report[0].lines.length, 3);
+  assert.equal(report[0].lines[2].newLn, 1);
+});
+
+test('Log snapshots preserve only newer matching live events and count them once', async () => {
+  const componentUrl = new URL('../../../web/src/components/RunLogsPane.tsx', import.meta.url).href;
+  const { mergeLogSnapshot } = await import(componentUrl);
+  const entry = (sequence: number, stream = 'assistant') => ({ id: `log-${sequence}`, sequence, runId: 'run-a',
+    taskId: 'task-a', agentId: 'deepseek', stream, text: `match ${sequence}`, timestamp: '2026-01-01T00:00:00.000Z' });
+  const snapshot = { runId: 'run-a', snapshotSequence: 10, logs: [entry(10)], olderLogs: true, totalCount: 10, matchingCount: 2 };
+  const live = [entry(8), entry(10), entry(11, 'tool'), entry(12), entry(12), { ...entry(13), runId: 'run-b' }];
+  const merged = mergeLogSnapshot(snapshot, live, { stream: 'assistant', search: 'match' });
+  assert.deepEqual(merged.logs.map((row: { id: string }) => row.id), ['log-10', 'log-12']);
+  assert.equal(merged.totalCount, 12);
+  assert.equal(merged.matchingCount, 3);
+  const toolPage = mergeLogSnapshot({ ...snapshot, logs: [], matchingCount: 0 }, live, { stream: 'tool' });
+  assert.deepEqual(toolPage.logs.map((row: { id: string }) => row.id), ['log-11']);
+  assert.equal(toolPage.totalCount, 12);
+  assert.equal(toolPage.matchingCount, 1);
+});
+
+test('Launcher ignores a stale PID that belongs to another Node application', { skip: process.platform !== 'win32' }, (t) => {
+  const tmpDir = createTempDir('aiwork-launcher-regression-');
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const launcher = fileURLToPath(new URL('../../../../scripts/aiwork-launcher.ps1', import.meta.url));
+  const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile(${quote(launcher)}, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw 'Launcher parse failed' }
+    $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Stop-AIWorkInstance' }, $true)
+    Invoke-Expression $definition.Extent.Text
+    $pidFile = ${quote(path.join(tmpDir, 'fixture.pid'))}
+    $serverEntry = 'C:\\AIWork\\apps\\server\\dist\\index.js'
+    $baseUrl = 'http://127.0.0.1:1'
+    $script:stopCalls = 0
+    function Test-AIWorkHealth { return $false }
+    function Get-Process { param($Id, $ErrorAction) return [pscustomobject]@{ Id = $Id; ProcessName = 'node' } }
+    function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) return [pscustomobject]@{ CommandLine = $script:commandLine } }
+    function Stop-Process { param($Id, [switch]$Force, $ErrorAction) $script:stopCalls++ }
+    $script:commandLine = 'node C:\\unrelated\\server.js'
+    Set-Content -LiteralPath $pidFile -Value '12345'
+    Stop-AIWorkInstance
+    if ($script:stopCalls -ne 0) { throw 'Killed an unrelated Node process' }
+    $script:commandLine = 'node "C:\\AIWork\\apps\\server\\dist\\index.js"'
+    Set-Content -LiteralPath $pidFile -Value '12345'
+    Stop-AIWorkInstance
+    if ($script:stopCalls -ne 1) { throw 'Did not stop the verified AIWork process' }
+  `;
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'pipe', windowsHide: true });
+});
 
 test('Antigravity discovery accepts tab-separated model and quota rows from the CLI', () => {
   assert.deepEqual(parseAgyModels('gemini-4-neon-high\tGemini 4 Neon (High)\r\ngemini-4-neon-low    Gemini 4 Neon (Low)\r\n'), [
@@ -1003,6 +1223,7 @@ test('Run logs lazy-load by run with cursor pagination, stream filtering, and es
   // 2. Latest page returns newest 200 logs in chronological ASC order with olderLogs=true
   const page1 = (await app.inject(`/api/runs/${run.id}/logs`)).json();
   assert.equal(page1.totalCount, 250);
+  assert.equal(page1.snapshotSequence, page1.logs.at(-1).sequence);
   assert.equal(page1.matchingCount, 250);
   assert.equal(page1.logs.length, 200);
   assert.equal(page1.olderLogs, true);

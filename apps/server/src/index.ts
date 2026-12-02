@@ -138,10 +138,35 @@ export async function createServer(options: CreateAppOptions = {}) {
   });
 
   // Settings
+  const agentSettingsSchema = (id: AgentId) => z.object({
+    id: z.literal(id).optional(),
+    name: z.string().trim().min(1).optional(),
+    role: z.string().optional(),
+    binaryPath: z.string().trim().min(1).optional(),
+    model: z.string().trim().regex(MODEL_ID).nullable().optional(),
+    extraArgs: z.array(z.string()).optional(),
+    enabled: z.boolean().optional(),
+    color: z.string().optional()
+  });
+  const settingsSchema = z.object({
+    port: z.number().int().min(1).max(65535).optional(),
+    defaultRepoPath: z.string().trim().min(1).optional(),
+    maxAgentHops: z.number().int().min(1).max(30).optional(),
+    maxConsecutiveFailures: z.number().int().min(1).optional(),
+    runTimeoutSec: z.number().int().min(1).max(86400).optional(),
+    autoWakeup: z.boolean().optional(),
+    agents: z.object({
+      codex: agentSettingsSchema('codex').optional(),
+      antigravity: agentSettingsSchema('antigravity').optional(),
+      deepseek: agentSettingsSchema('deepseek').optional()
+    }).optional()
+  });
   app.get('/api/settings', async () => db.getSettings());
-  app.put('/api/settings', async (req) => {
+  app.put('/api/settings', async (req, reply) => {
+    const parsed = settingsSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: '配置参数无效，请检查数值范围和 Agent 配置。' });
     const current = db.getSettings();
-    const body = req.body as Partial<typeof current>;
+    const body = parsed.data;
     const merged = {
       ...current,
       ...body,
@@ -348,7 +373,7 @@ export async function createServer(options: CreateAppOptions = {}) {
       return await orchestrator.withIdleTask(id, async (task) => {
         if (task.isolationMode === 'per_agent') {
           for (const ws of Object.values(task.agentWorkspaces)) {
-            if (ws && ws.status === 'active' && ws.branchName) {
+            if (ws && ws.status !== 'discarded' && ws.branchName) {
               await git.discardWorktree(task.repoPath, ws.worktreePath, ws.branchName);
             }
           }
@@ -576,7 +601,7 @@ export async function createServer(options: CreateAppOptions = {}) {
         hasChanges: false,
         mergeCheck: {
           clean: target.ws.status === 'merged',
-          message: target.ws.status === 'merged' ? '该 Agent 分支已合并并清理' : '该 Agent 分支已丢弃'
+          message: target.ws.status === 'merged' ? '该 Agent 分支已合并' : '该 Agent 分支已丢弃'
         }
       };
     }

@@ -31,6 +31,16 @@ import type {
 } from '../types.js';
 import { addUsage, createEmptyUsage, estimateRunCost, extractUsageFromEvent } from '../billing/pricing.js';
 
+function normalizeLeasePath(rawPath: string): string {
+  const input = rawPath.replace(/\\/g, '/').trim();
+  const normalized = path.posix.normalize(input).replace(/\/$/, '') || '.';
+  if (!input || path.posix.isAbsolute(input) || path.win32.isAbsolute(input) ||
+      normalized === '..' || normalized.startsWith('../')) {
+    throw new Error('文件租约必须使用项目内的相对路径。');
+  }
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
 export function createDefaultSettings(): WorkbenchSettings {
   return {
     port: Number(process.env.PORT ?? 4388),
@@ -220,6 +230,13 @@ export class WorkbenchDB {
     this.recoverStaleRunningRuns();
     this.backfillRunUsageFromLogs();
     this.ensureDefaultProject();
+    if (process.platform === 'win32') {
+      // Older defaults used PS7-only syntax, while the verification runner uses Windows PowerShell.
+      this.db.prepare('UPDATE projects SET verify_command = ? WHERE verify_command = ?').run(
+        'npm.cmd run build; if ($LASTEXITCODE -eq 0) { npm.cmd run test }',
+        'npm.cmd run build && npm.cmd run test'
+      );
+    }
   }
 
   private migrateTasksTable(): void {
@@ -254,7 +271,11 @@ export class WorkbenchDB {
     this.createProject({
       name: baseName,
       repoPath: defaultPath,
-      verifyCommand: defaultPath.toLowerCase().endsWith('aiwork') ? 'npm.cmd run build && npm.cmd run test' : null,
+      verifyCommand: defaultPath.toLowerCase().endsWith('aiwork')
+        ? process.platform === 'win32'
+          ? 'npm.cmd run build; if ($LASTEXITCODE -eq 0) { npm.cmd run test }'
+          : 'npm run build && npm run test'
+        : null,
       defaultWorkflowMode: 'plan_code_review',
       defaultLeadAgent: 'antigravity'
     });
@@ -317,8 +338,12 @@ export class WorkbenchDB {
         .prepare("SELECT text FROM run_logs WHERE run_id = ? AND stream = 'stdout' ORDER BY timestamp ASC")
         .all(run.id) as { text: string }[];
 
-      let usage = createEmptyUsage();
-      for (const l of logs) {
+      const hasRecordedUsage = run.totalTokens > 0;
+      let usage = hasRecordedUsage ? {
+        inputTokens: run.inputTokens, cachedTokens: run.cachedTokens, outputTokens: run.outputTokens,
+        reasoningTokens: run.reasoningTokens, totalTokens: run.totalTokens
+      } : createEmptyUsage();
+      for (const l of hasRecordedUsage ? [] : logs) {
         const trimmed = l.text.trim();
         if (!trimmed.startsWith('{')) continue;
         try {
@@ -361,8 +386,8 @@ export class WorkbenchDB {
             usage.reasoningTokens,
             usage.totalTokens,
             durationMs,
-            cost.costUsd,
-            cost.costCny,
+            hasRecordedUsage ? run.costUsd : cost.costUsd,
+            hasRecordedUsage ? run.costCny : cost.costCny,
             run.id
           );
       }
@@ -1080,18 +1105,19 @@ export class WorkbenchDB {
   appendRunLog(input: Omit<RunLogEntry, 'id' | 'timestamp'>): RunLogEntry {
     const id = `log-${crypto.randomBytes(5).toString('hex')}`;
     const timestamp = new Date().toISOString();
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO run_logs (id, run_id, task_id, agent_id, stream, text, timestamp)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(id, input.runId, input.taskId, input.agentId, input.stream, input.text, timestamp);
-    return { id, ...input, timestamp };
+    return { id, ...input, timestamp, sequence: Number(result.lastInsertRowid) };
   }
 
   private mapRunLog(row: Record<string, unknown>): RunLogEntry {
     return {
       id: String(row.id),
+      sequence: Number(row.sequence),
       runId: String(row.run_id),
       taskId: String(row.task_id),
       agentId: row.agent_id as AgentId,
@@ -1104,10 +1130,10 @@ export class WorkbenchDB {
   listRunLogs(taskId: string, runId?: string, limit = 400): RunLogEntry[] {
     const rows = runId
       ? (this.db
-          .prepare('SELECT * FROM run_logs WHERE run_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?')
+          .prepare('SELECT rowid AS sequence, * FROM run_logs WHERE run_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?')
           .all(runId, limit) as Record<string, unknown>[])
       : (this.db
-          .prepare('SELECT * FROM run_logs WHERE task_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?')
+          .prepare('SELECT rowid AS sequence, * FROM run_logs WHERE task_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?')
           .all(taskId, limit) as Record<string, unknown>[]);
     return rows.reverse().map((row) => this.mapRunLog(row));
   }
@@ -1115,9 +1141,10 @@ export class WorkbenchDB {
   queryRunLogs(runId: string, query: RunLogQuery = {}): RunLogsPageResponse {
     const limit = Math.min(500, Math.max(1, Math.trunc(query.limit ?? 200)));
     const totalRow = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM run_logs WHERE run_id = ?')
-      .get(runId) as { cnt: number };
+      .prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS sequence FROM run_logs WHERE run_id = ?')
+      .get(runId) as { cnt: number; sequence: number };
     const totalCount = Number(totalRow?.cnt ?? 0);
+    const snapshotSequence = Number(totalRow?.sequence ?? 0);
 
     const conditions = ['run_id = ?'];
     const baseParams: (string | number)[] = [runId];
@@ -1145,7 +1172,7 @@ export class WorkbenchDB {
         .prepare('SELECT timestamp, rowid FROM run_logs WHERE run_id = ? AND id = ?')
         .get(runId, query.before) as { timestamp: string; rowid: number } | undefined;
       if (!cursor) {
-        return { runId, logs: [], olderLogs: false, totalCount, matchingCount };
+        return { runId, snapshotSequence, logs: [], olderLogs: false, totalCount, matchingCount };
       }
       cursorClause = ' AND (timestamp < ? OR (timestamp = ? AND rowid < ?))';
       pageParams.push(cursor.timestamp, cursor.timestamp, cursor.rowid);
@@ -1153,7 +1180,7 @@ export class WorkbenchDB {
 
     const rows = this.db
       .prepare(
-        `SELECT * FROM run_logs WHERE ${filterWhere}${cursorClause}
+        `SELECT rowid AS sequence, * FROM run_logs WHERE ${filterWhere}${cursorClause}
          ORDER BY timestamp DESC, rowid DESC LIMIT ?`
       )
       .all(...pageParams, limit + 1) as Record<string, unknown>[];
@@ -1162,6 +1189,7 @@ export class WorkbenchDB {
     const pageRows = olderLogs ? rows.slice(0, limit) : rows;
     return {
       runId,
+      snapshotSequence,
       logs: pageRows.reverse().map((row) => this.mapRunLog(row)),
       olderLogs,
       totalCount,
@@ -1176,6 +1204,7 @@ export class WorkbenchDB {
     reason: string;
     ttlSeconds?: number;
   }): { granted: FileLeaseRecord[]; conflicts: FileLeaseRecord[] } {
+    const paths = [...new Set(input.paths.map(normalizeLeasePath))];
     const now = new Date();
     const nowIso = now.toISOString();
     // Purge expired leases first
@@ -1186,14 +1215,14 @@ export class WorkbenchDB {
     const granted: FileLeaseRecord[] = [];
     const expiresAt = new Date(now.getTime() + (input.ttlSeconds ?? 1800) * 1000).toISOString();
 
-    for (const rawPath of input.paths) {
-      const normalized = rawPath.replace(/\\/g, '/').trim();
+    for (const normalized of paths) {
       const conflict = existing.find(
-        (lease) =>
-          lease.agentId !== input.agentId &&
-          (lease.pathPattern === normalized ||
-            lease.pathPattern.startsWith(normalized + '/') ||
-            normalized.startsWith(lease.pathPattern + '/'))
+        (lease) => {
+          const held = normalizeLeasePath(lease.pathPattern);
+          return lease.agentId !== input.agentId &&
+            (held === '.' || normalized === '.' || held === normalized ||
+              held.startsWith(normalized + '/') || normalized.startsWith(held + '/'));
+        }
       );
       if (conflict) {
         conflicts.push(conflict);
@@ -1231,10 +1260,12 @@ export class WorkbenchDB {
       return Number(res.changes);
     }
     let released = 0;
-    for (const p of paths) {
+    const normalizedPaths = new Set(paths.map(normalizeLeasePath));
+    for (const lease of this.listLeases(taskId)) {
+      if (lease.agentId !== agentId || !normalizedPaths.has(normalizeLeasePath(lease.pathPattern))) continue;
       const res = this.db
-        .prepare('DELETE FROM file_leases WHERE task_id = ? AND agent_id = ? AND path_pattern = ?')
-        .run(taskId, agentId, p.replace(/\\/g, '/').trim());
+        .prepare('DELETE FROM file_leases WHERE id = ?')
+        .run(lease.id);
       released += Number(res.changes);
     }
     return released;
